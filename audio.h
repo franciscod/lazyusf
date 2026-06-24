@@ -8,9 +8,13 @@ void InitAudio(void);
 void DoneAudio(void);
 void OpenSound(void);
 void CloseSound(void);
+void StopPlaybackDevice(void);
+void StartPlaybackDevice(void);
 
 extern int8_t useFlac;
 extern int8_t playingback;
 extern uint32_t SampleRate;
+extern volatile int paused;
+extern volatile int audio_parked;
 
 #endif

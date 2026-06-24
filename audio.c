@@ -65,8 +65,26 @@ FLAC__StreamEncoder * flacEncoder=NULL; // pointer to flac encoder
 uint32_t SampleRate = 0;
 
 int8_t playingback = 1;
+
+/* libao device buffer length in milliseconds (string, as ao options take
+ * strings). Kept small so ao_close() drains quickly on suspend and pause/skip
+ * latency stays low; the macosx driver clamps below 100ms. */
+#define AUDIO_BUFFER_MS "100"
+
+/* set by the key thread when spacebar toggles pause; read by AddBuffer on the
+ * emulation thread, which blocks while it is set. */
+volatile int paused = 0;
+
+/* set by AddBuffer while it is parked in the pause loop (i.e. not inside
+ * ao_play); the suspend thread waits for this before closing the device. */
+volatile int audio_parked = 0;
 #ifdef PLAYBACK_SUPPORT
+static void ensure_device_open(void);
 ao_device *device;
+/* sample rate the open device was configured with; the device is kept open
+ * across tracks and only reopened when this changes, so skipping tracks does
+ * not pay the ao_close() drain + ao_open_live() setup cost every time. */
+static uint32_t device_rate = 0;
 #endif // PLAYBACK_SUPPORT
 
 void InitAudio(void)
@@ -81,7 +99,15 @@ void DoneAudio(void)
 {
 #ifdef PLAYBACK_SUPPORT
     if(playingback)
+    {
+        if(device != NULL)
+        {
+            ao_close(device);
+            device = NULL;
+            device_rate = 0;
+        }
         ao_shutdown();
+    }
 #endif
 }
 
@@ -209,6 +235,24 @@ void OpenSound(void)
 #endif // FLAC_SUPPORT
 #ifdef PLAYBACK_SUPPORT
     if(playingback)
+        ensure_device_open();
+#endif // PLAYBACK_SUPPORT
+
+}
+
+#ifdef PLAYBACK_SUPPORT
+/* Open the playback device for the current SampleRate, reusing the existing
+ * one unless the rate changed. The kept-open device's buffered tail bridges
+ * the gap while the next track loads, so track switches are fast and gapless. */
+static void ensure_device_open(void)
+{
+    if (device != NULL && device_rate != SampleRate)
+    {
+        ao_close(device);
+        device = NULL;
+    }
+
+    if (device == NULL)
     {
         int default_driver = ao_default_driver_id();
 
@@ -219,7 +263,16 @@ void OpenSound(void)
         format.rate = SampleRate;
         format.byte_format = AO_FMT_NATIVE;
 
-        device = ao_open_live(default_driver, &format, NULL);
+        /* Request a small device buffer. The default is large (~hundreds of
+         * ms), which is what made Ctrl-Z feel sluggish: ao_close() drains the
+         * whole buffer before returning. A small buffer also lowers latency
+         * for pause/skip. The macosx driver clamps this to a 100ms minimum.
+         * Bump AUDIO_BUFFER_MS if a too-small buffer causes underrun crackle. */
+        ao_option *options = NULL;
+        ao_append_option(&options, "buffer_time", AUDIO_BUFFER_MS);
+
+        device = ao_open_live(default_driver, &format, options);
+        ao_free_options(options);
         if (device == NULL)
         {
             fprintf(stderr, "Error opening device.\n");
@@ -227,9 +280,32 @@ void OpenSound(void)
             Release_Memory();
             exit(1);
         }
+        device_rate = SampleRate;
     }
+}
 #endif // PLAYBACK_SUPPORT
 
+/* Stop the audio device entirely (used before suspending, so the macOS audio
+ * HAL doesn't loop its last ring buffer while the process is frozen). Must be
+ * called from a context where the emulation thread is not inside ao_play. */
+void StopPlaybackDevice(void)
+{
+#ifdef PLAYBACK_SUPPORT
+    if (playingback && device != NULL)
+    {
+        ao_close(device);
+        device = NULL;
+    }
+#endif
+}
+
+/* Reopen the audio device after a resume. */
+void StartPlaybackDevice(void)
+{
+#ifdef PLAYBACK_SUPPORT
+    if (playingback)
+        ensure_device_open();
+#endif
 }
 
 void CloseSound(void)
@@ -249,11 +325,9 @@ void CloseSound(void)
     }
 #endif // FLAC_SUPPORT
 #ifdef PLAYBACK_SUPPORT
-    if(playingback)
-    {
-        ao_close(device);
-        device = NULL;
-    }
+    /* Intentionally leave the playback device open between tracks; it is
+     * closed once in DoneAudio(). This keeps the audio stream alive across a
+     * skip so we avoid the ao_close() drain stall and ao_open_live() setup. */
 #endif // PLAYBACK_SUPPORT
 }
 
@@ -289,6 +363,18 @@ void AddBuffer(unsigned char *buf, unsigned int length)
 #endif // FLAC_SUPPORT
 
     double vol = 1.0;
+
+    /* spacebar pause: block the emulation thread here so the device drains to
+     * silence and play_time stops advancing. cpu_running dropping to 0 (n/p/q)
+     * breaks us out, keeping those keys responsive while paused. audio_parked
+     * tells the suspend thread it is safe to close the device (we are not
+     * inside ao_play). */
+    while (playingback && paused && cpu_running)
+    {
+        audio_parked = 1;
+        usleep(10000);
+    }
+    audio_parked = 0;
 
     if(!cpu_running)
     {

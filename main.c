@@ -11,13 +11,14 @@
 #include <pthread.h>
 
 #include <signal.h>
+#include <errno.h>
 
 #include "main.h"
 #include "usf.h"
 #include "audio.h"
 #include "memory.h"
 
-#define VERSION "0.260518.1"
+#define VERSION "0.260624.1"
 
 static const struct
 {
@@ -71,24 +72,67 @@ static uint32_t saved_track_time = 0;
 static pthread_mutex_t term_mutex = PTHREAD_MUTEX_INITIALIZER;
 static volatile bool display_ready = false;
 
+/* set by the resume handler to reprint the whole track-info block, which the
+ * terminal has scrolled away while we were suspended */
+static volatile bool redraw_all = false;
+
+/* set by suspend_thread around its own SIGSTOP so the SIGCONT handler knows the
+ * resume is already being handled there and must not redraw a second time */
+static volatile sig_atomic_t self_suspending = 0;
+
 static void print_status(void)
 {
     if (!isatty(STDOUT_FILENO)) return;
     uint32_t cur_ms = (uint32_t)play_time;
+    const char *hint = "[space] pause  [n] next  [p] previous  [l] forever  [q] quit";
+    const char *mark = paused ? "  [PAUSED]" : "";
     if (track_time >> (sizeof(uint32_t)*8 - 1)) {
-        printf("\r\033[K[n] next  [p] previous  [l] forever  [q] quit    %u:%02u / Forever",
-            cur_ms / 60000, (cur_ms / 1000) % 60);
+        printf("\r\033[K%s    %u:%02u / Forever%s",
+            hint, cur_ms / 60000, (cur_ms / 1000) % 60, mark);
     } else {
         uint32_t tot_ms = track_time;
-        printf("\r\033[K[n] next  [p] previous  [l] forever  [q] quit    %u:%02u / %u:%02u",
-            cur_ms / 60000, (cur_ms / 1000) % 60,
-            tot_ms / 60000, (tot_ms / 1000) % 60);
+        printf("\r\033[K%s    %u:%02u / %u:%02u%s",
+            hint, cur_ms / 60000, (cur_ms / 1000) % 60,
+            tot_ms / 60000, (tot_ms / 1000) % 60, mark);
     }
     fflush(stdout);
 }
 
+/* number of lines in the track-info block printed by print_track_info() */
+#define TRACK_LINES 7
+
+/* (re)print the full track-info block followed by the status line, at the
+ * current cursor position. Used on first display and to restore the display
+ * after the terminal scrolled (e.g. returning from Ctrl-Z). */
+static void print_track_info(void)
+{
+    if (!isatty(STDOUT_FILENO)) return;
+    /* clear the current line first: on resume a status-line repaint may have
+     * raced ahead of us onto this line; start the block cleanly over it. */
+    printf("\r\033[K");
+    printf("%-12s%s\033[K\n", "Game:", game);
+    printf("%-12s%s\033[K\n", "Title:", title);
+    printf("%-12s%s\033[K\n", "Artist:", artist);
+    printf("%-12s%s\033[K\n", "Genre:", genre);
+    printf("%-12s%s\033[K\n", "Copyright:", copyright);
+    printf("%-12s%s\033[K\n", "Year:", year);
+    printf("\033[K\n");
+    print_status();
+}
+
 static struct termios orig_termios;
+static struct termios raw_termios;
 static bool raw_mode_active = false;
+static bool raw_mode_wanted = false;
+
+/* re-apply the raw terminal settings captured by enable_raw_mode().
+ * async-signal-safe: only calls tcsetattr. */
+static void apply_raw_mode(void)
+{
+    if (!raw_mode_wanted) return;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_termios);
+    raw_mode_active = true;
+}
 
 static void disable_raw_mode(void)
 {
@@ -103,24 +147,35 @@ static void enable_raw_mode(void)
     if (!isatty(STDIN_FILENO)) return;
     tcgetattr(STDIN_FILENO, &orig_termios);
     atexit(disable_raw_mode);
-    struct termios raw = orig_termios;
-    raw.c_lflag &= ~(ECHO | ICANON);
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
-    raw_mode_active = true;
+    raw_termios = orig_termios;
+    raw_termios.c_lflag &= ~(ECHO | ICANON);
+    raw_termios.c_cc[VMIN] = 1;
+    raw_termios.c_cc[VTIME] = 0;
+    raw_mode_wanted = true;
+    apply_raw_mode();
 }
 
 static void *key_reader(void *arg)
 {
     (void)arg;
     char c;
-    while (read(STDIN_FILENO, &c, 1) == 1) {
+    for (;;) {
+        ssize_t r = read(STDIN_FILENO, &c, 1);
+        if (r != 1) {
+            /* A blocking read() is interrupted (EINTR) when the process is
+             * suspended (Ctrl-Z) and resumed; just retry instead of letting
+             * the thread die, which would kill keyboard controls for good. */
+            if (r < 0 && (errno == EINTR || errno == EAGAIN))
+                continue;
+            break; /* real EOF or error */
+        }
         switch (c) {
         case 'n': case 'N':
+            paused = 0;          /* a skip resumes playback */
             StopEmulation();
             break;
         case 'p': case 'P':
+            paused = 0;          /* a skip resumes playback */
             go_prev = true;
             StopEmulation();
             break;
@@ -132,6 +187,12 @@ static void *key_reader(void *arg)
             } else {
                 track_time = saved_track_time;
             }
+            pthread_mutex_lock(&term_mutex);
+            if (display_ready) print_status();
+            pthread_mutex_unlock(&term_mutex);
+            break;
+        case ' ':
+            paused = !paused;
             pthread_mutex_lock(&term_mutex);
             if (display_ready) print_status();
             pthread_mutex_unlock(&term_mutex);
@@ -150,8 +211,14 @@ static void *status_thread(void *arg)
     (void)arg;
     while (!quit_all) {
         pthread_mutex_lock(&term_mutex);
-        if (display_ready)
-            print_status();
+        if (display_ready) {
+            if (redraw_all) {
+                redraw_all = false;
+                print_track_info();
+            } else {
+                print_status();
+            }
+        }
         pthread_mutex_unlock(&term_mutex);
         usleep(250000);
     }
@@ -173,6 +240,71 @@ void sig(int signo)
         disable_raw_mode();
         exit(0);
     }
+}
+
+/* Dedicated thread that handles Ctrl-Z (SIGTSTP) via sigwait so the work runs
+ * in normal context, not a signal handler. That lets us safely close the audio
+ * device before freezing: once the process is stopped the macOS audio HAL is
+ * no longer serviced and loops its last ring buffer, so we must stop the device
+ * (not merely drain it) to get clean silence. We then self-suspend with
+ * SIGSTOP and, on resume, reopen the device and restore the terminal. */
+static void *suspend_thread(void *arg)
+{
+    (void)arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTSTP);
+
+    for (;;)
+    {
+        int s;
+        if (sigwait(&set, &s) != 0)
+            continue;
+
+        /* pause the emulation thread and wait for it to park outside ao_play
+         * so closing the device can't race an in-flight write (bounded wait) */
+        int prev_paused = paused;
+        paused = 1;
+        for (int i = 0; i < 200 && !audio_parked; i++)
+            usleep(1000);
+
+        StopPlaybackDevice();
+
+        pthread_mutex_lock(&term_mutex);
+        bool was_active = raw_mode_active;
+        disable_raw_mode();
+        if (was_active)
+            (void)write(STDOUT_FILENO, "\r\n", 2);
+        pthread_mutex_unlock(&term_mutex);
+
+        self_suspending = 1;       /* tell cont_handler we own this resume */
+        raise(SIGSTOP);            /* actually suspend until 'fg' */
+
+        /* resumed */
+        StartPlaybackDevice();
+        pthread_mutex_lock(&term_mutex);
+        if (was_active)
+            apply_raw_mode();
+        if (display_ready)
+            print_track_info();    /* redraw now, don't wait for the status poll */
+        pthread_mutex_unlock(&term_mutex);
+        paused = prev_paused;      /* keep playing unless paused before suspend */
+    }
+    return NULL;
+}
+
+/* Resume from an external stop (e.g. kill -STOP): re-enter raw mode and redraw.
+ * The Ctrl-Z path handles its own resume inside suspend_thread. */
+void cont_handler(int signo)
+{
+    (void)signo;
+    apply_raw_mode();
+    if (self_suspending) {
+        /* Ctrl-Z resume: suspend_thread redraws directly, don't double it */
+        self_suspending = 0;
+        return;
+    }
+    redraw_all = true;
 }
 
 void InitSigHandler(void)
@@ -199,6 +331,27 @@ void InitSigHandler(void)
     if(sigaction(SIGINT, &act, NULL))
     {
         printf("error setting up exception handler\n");
+    }
+
+    /* Block SIGTSTP process-wide so Ctrl-Z does not stop us asynchronously;
+     * suspend_thread consumes it via sigwait and suspends cleanly. Setting the
+     * mask here (before the worker threads are created) means they inherit it. */
+    sigset_t tstpset;
+    sigemptyset(&tstpset);
+    sigaddset(&tstpset, SIGTSTP);
+    pthread_sigmask(SIG_BLOCK, &tstpset, NULL);
+
+    /* Resume (fg) handling so raw mode is re-entered on resume from an external
+     * stop. SA_RESTART keeps the blocked read() in key_reader alive instead of
+     * returning EINTR. */
+    struct sigaction job;
+    sigemptyset(&job.sa_mask);
+    job.sa_flags = SA_RESTART;
+
+    job.sa_handler = cont_handler;
+    if(sigaction(SIGCONT, &job, NULL))
+    {
+        printf("error setting up resume handler\n");
     }
 }
 
@@ -405,6 +558,10 @@ int main(int argc, char** argv)
         enable_raw_mode();
         pthread_create(&key_tid, NULL, key_reader, NULL);
         key_thread_running = true;
+        /* handles Ctrl-Z; SIGTSTP was blocked process-wide in InitSigHandler
+         * so this thread can sigwait it and suspend cleanly */
+        pthread_t suspend_tid;
+        pthread_create(&suspend_tid, NULL, suspend_thread, NULL);
     }
     if(isatty(STDOUT_FILENO))
     {
@@ -431,21 +588,13 @@ int main(int argc, char** argv)
             saved_track_time = track_time;
             if(playForever)
                 track_time |= 1u << (sizeof(uint32_t)*8 - 1);
-#define TRACK_LINES 7
             pthread_mutex_lock(&term_mutex);
             if(!first_track && isatty(STDOUT_FILENO))
                 printf("\033[%dF", TRACK_LINES);
             first_track = false;
 
-            printf("%-12s%s\033[K\n", "Game:", game);
-            printf("%-12s%s\033[K\n", "Title:", title);
-            printf("%-12s%s\033[K\n", "Artist:", artist);
-            printf("%-12s%s\033[K\n", "Genre:", genre);
-            printf("%-12s%s\033[K\n", "Copyright:", copyright);
-            printf("%-12s%s\033[K\n", "Year:", year);
-            printf("\033[K\n");
             display_ready = true;
-            print_status();
+            print_track_info();
             pthread_mutex_unlock(&term_mutex);
 
             if(doublePlayLength)
