@@ -233,12 +233,26 @@ void sig(int signo)
         play_time = track_time;
         break;
     case SIGINT:
+    case SIGTERM:
+    case SIGHUP:
+    {
+        /* First signal: request a clean shutdown. Stopping the CPU unwinds
+         * usf_play() (AddBuffer's pause and queue waits both check
+         * cpu_running) and quit_all ends the playlist loop, so main() closes
+         * the audio device and restores the terminal in normal context.
+         * A second signal means that is stuck: restore the terminal (tcsetattr
+         * is async-signal-safe) and exit immediately. */
+        static volatile sig_atomic_t quitting = 0;
+        if (quitting) {
+            if (raw_mode_active)
+                tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
+            _exit(128 + signo);
+        }
+        quitting = 1;
         quit_all = true;
         StopEmulation();
-        Release_Memory();
-        DoneAudio();
-        disable_raw_mode();
-        exit(0);
+        break;
+    }
     }
 }
 
@@ -313,22 +327,30 @@ void InitSigHandler(void)
     sigemptyset(&blockset);
     sigaddset(&blockset, SIGUSR1);
     sigaddset(&blockset, SIGINT);
+    sigaddset(&blockset, SIGTERM);
+    sigaddset(&blockset, SIGHUP);
     sigprocmask(SIG_UNBLOCK, &blockset, NULL);
 
     sigset_t sset;
     sigemptyset(&sset);
     sigaddset(&sset, SIGUSR1);
     sigaddset(&sset, SIGINT);
+    sigaddset(&sset, SIGTERM);
+    sigaddset(&sset, SIGHUP);
 
     struct sigaction act;
+    memset(&act, 0, sizeof(act));
     act.sa_mask = sset;
+    act.sa_flags = 0;
     act.sa_handler = sig;
 
     if(sigaction(SIGUSR1, &act, NULL))
     {
         printf("error setting up exception handler\n");
     }
-    if(sigaction(SIGINT, &act, NULL))
+    if(sigaction(SIGINT, &act, NULL) ||
+       sigaction(SIGTERM, &act, NULL) ||
+       sigaction(SIGHUP, &act, NULL))
     {
         printf("error setting up exception handler\n");
     }

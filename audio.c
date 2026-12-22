@@ -98,6 +98,11 @@ void InitAudio(void)
 #ifdef PLAYBACK_SUPPORT
     if(playingback)
     {
+        /* SDL (notably SDL3 behind sdl2-compat) otherwise installs its own
+         * SIGINT/SIGTERM handlers that just queue an SDL_QUIT event, which we
+         * never poll, so `kill` would be silently ignored. Signals are handled
+         * in main.c instead. */
+        SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
         if(SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
         {
             fprintf(stderr, "SDL audio init failed: %s\n", SDL_GetError());
