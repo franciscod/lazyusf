@@ -17,22 +17,27 @@ set(CMAKE_C_FLAGS "-D_GNU_SOURCE -fno-strict-aliasing -fstack-protector -funwind
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_library(FLAC_LIBRARIES FLAC)
-find_library(AO_LIBRARIES ao)
 find_library(OGG_LIBRARIES ogg)
+
+# SDL2 provides on-the-fly playback
+find_package(SDL2 QUIET)
+if(NOT SDL2_FOUND)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(SDL2 sdl2)
+    endif()
+endif()
 
 # Ensure headers from the same prefix as the libraries are found
 get_filename_component(_ogg_libdir "${OGG_LIBRARIES}" DIRECTORY)
 include_directories("${_ogg_libdir}/../include")
-if(AO_LIBRARIES)
-    get_filename_component(_ao_libdir "${AO_LIBRARIES}" DIRECTORY)
-    include_directories("${_ao_libdir}/../include")
-endif()
 
-if(UNIX AND NOT AO_LIBRARIES)
-    message(ERROR "Could not find libao. On-the-Fly playback won't be available. On Linux systems try installing: libao-devel (RPM based systems) or libao-dev (DEB based systems)")
+if(UNIX AND NOT SDL2_FOUND AND NOT SDL2_LIBRARIES)
+    message(ERROR "Could not find SDL2. On-the-Fly playback won't be available. On macOS: brew install sdl2. On Linux try: SDL2-devel (RPM based systems) or libsdl2-dev (DEB based systems)")
 elseif(NOT BUILD_STATIC)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DPLAYBACK_SUPPORT")
-    set(LD_FLAGS ${LD_FLAGS} ${AO_LIBRARIES} pthread)
+    include_directories(${SDL2_INCLUDE_DIRS})
+    set(LD_FLAGS ${LD_FLAGS} ${SDL2_LIBRARIES} pthread)
 endif()
 
 if(UNIX AND NOT FLAC_LIBRARIES)

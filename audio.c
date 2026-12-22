@@ -11,7 +11,7 @@
 #endif
 
 #ifdef PLAYBACK_SUPPORT
-#include <ao/ao.h>
+#include <SDL.h>
 #endif
 
 #include "usf.h"
@@ -66,24 +66,30 @@ uint32_t SampleRate = 0;
 
 int8_t playingback = 1;
 
-/* libao device buffer length in milliseconds (string, as ao options take
- * strings). Kept small so ao_close() drains quickly on suspend and pause/skip
- * latency stays low; the macosx driver clamps below 100ms. */
-#define AUDIO_BUFFER_MS "100"
+/* Hardware audio buffer size in sample frames (power of two, per SDL). Kept
+ * small so the queue drains quickly on suspend and pause/skip latency stays
+ * low. 1024 frames at 32kHz is ~32ms. */
+#define AUDIO_BUFFER_FRAMES 1024
+
+/* High-water mark for queued audio, in bytes. AddBuffer blocks the emulation
+ * thread until the queue falls below this, reproducing the back-pressure that
+ * libao's blocking ao_play() used to provide (this is what throttles emulation
+ * to real time). ~200ms of stereo 16-bit audio at 48kHz. */
+#define AUDIO_QUEUE_HIGH_WATER (48000 * 2 * 2 / 5)
 
 /* set by the key thread when spacebar toggles pause; read by AddBuffer on the
  * emulation thread, which blocks while it is set. */
 volatile int paused = 0;
 
-/* set by AddBuffer while it is parked in the pause loop (i.e. not inside
- * ao_play); the suspend thread waits for this before closing the device. */
+/* set by AddBuffer while it is parked in the pause loop (i.e. not pushing
+ * audio); the suspend thread waits for this before closing the device. */
 volatile int audio_parked = 0;
 #ifdef PLAYBACK_SUPPORT
 static void ensure_device_open(void);
-ao_device *device;
+static SDL_AudioDeviceID device = 0;
 /* sample rate the open device was configured with; the device is kept open
  * across tracks and only reopened when this changes, so skipping tracks does
- * not pay the ao_close() drain + ao_open_live() setup cost every time. */
+ * not pay the device teardown + setup cost every time. */
 static uint32_t device_rate = 0;
 #endif // PLAYBACK_SUPPORT
 
@@ -91,7 +97,13 @@ void InitAudio(void)
 {
 #ifdef PLAYBACK_SUPPORT
     if(playingback)
-        ao_initialize();
+    {
+        if(SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
+        {
+            fprintf(stderr, "SDL audio init failed: %s\n", SDL_GetError());
+            StopEmulation();
+        }
+    }
 #endif
 }
 
@@ -100,13 +112,13 @@ void DoneAudio(void)
 #ifdef PLAYBACK_SUPPORT
     if(playingback)
     {
-        if(device != NULL)
+        if(device != 0)
         {
-            ao_close(device);
-            device = NULL;
+            SDL_CloseAudioDevice(device);
+            device = 0;
             device_rate = 0;
         }
-        ao_shutdown();
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
 #endif
 }
@@ -246,41 +258,32 @@ void OpenSound(void)
  * the gap while the next track loads, so track switches are fast and gapless. */
 static void ensure_device_open(void)
 {
-    if (device != NULL && device_rate != SampleRate)
+    if (device != 0 && device_rate != SampleRate)
     {
-        ao_close(device);
-        device = NULL;
+        SDL_CloseAudioDevice(device);
+        device = 0;
     }
 
-    if (device == NULL)
+    if (device == 0)
     {
-        int default_driver = ao_default_driver_id();
+        SDL_AudioSpec want, have;
+        SDL_zero(want);
+        want.freq = SampleRate;
+        want.format = AUDIO_S16SYS;   /* native-endian 16-bit, matches the swap in AddBuffer */
+        want.channels = 2;
+        want.samples = AUDIO_BUFFER_FRAMES;
+        want.callback = NULL;         /* NULL => use SDL_QueueAudio push model */
 
-        ao_sample_format format;
-        memset(&format, 0, sizeof(format));
-        format.bits = 16;
-        format.channels = 2;
-        format.rate = SampleRate;
-        format.byte_format = AO_FMT_NATIVE;
-
-        /* Request a small device buffer. The default is large (~hundreds of
-         * ms), which is what made Ctrl-Z feel sluggish: ao_close() drains the
-         * whole buffer before returning. A small buffer also lowers latency
-         * for pause/skip. The macosx driver clamps this to a 100ms minimum.
-         * Bump AUDIO_BUFFER_MS if a too-small buffer causes underrun crackle. */
-        ao_option *options = NULL;
-        ao_append_option(&options, "buffer_time", AUDIO_BUFFER_MS);
-
-        device = ao_open_live(default_driver, &format, options);
-        ao_free_options(options);
-        if (device == NULL)
+        device = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+        if (device == 0)
         {
-            fprintf(stderr, "Error opening device.\n");
+            fprintf(stderr, "Error opening audio device: %s\n", SDL_GetError());
             StopEmulation();
             Release_Memory();
             exit(1);
         }
         device_rate = SampleRate;
+        SDL_PauseAudioDevice(device, 0);  /* start playback */
     }
 }
 #endif // PLAYBACK_SUPPORT
@@ -291,10 +294,11 @@ static void ensure_device_open(void)
 void StopPlaybackDevice(void)
 {
 #ifdef PLAYBACK_SUPPORT
-    if (playingback && device != NULL)
+    if (playingback && device != 0)
     {
-        ao_close(device);
-        device = NULL;
+        SDL_CloseAudioDevice(device);
+        device = 0;
+        device_rate = 0;
     }
 #endif
 }
@@ -450,18 +454,30 @@ void AddBuffer(unsigned char *buf, unsigned int length)
     if(playingback)
     {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-        /* buffer is big-endian; swap to native for ao */
+        /* buffer is big-endian; swap to native (AUDIO_S16SYS) for SDL */
         for (unsigned int j = 0; j < length; j += 2) {
             uint8_t tmp = buf[j]; buf[j] = buf[j+1]; buf[j+1] = tmp;
         }
-        ao_play(device, (char*)buf, length);
+        SDL_QueueAudio(device, buf, length);
         /* restore big-endian for .au / FLAC output below */
         for (unsigned int j = 0; j < length; j += 2) {
             uint8_t tmp = buf[j]; buf[j] = buf[j+1]; buf[j+1] = tmp;
         }
 #else
-        ao_play(device, (char*)buf, length);
+        SDL_QueueAudio(device, buf, length);
 #endif
+        /* SDL_QueueAudio does not block, so throttle the emulation thread here
+         * to keep it near real time: wait while the queue is full. Bail out if
+         * the device is torn down (suspend) or the cpu stops (n/p/q). The
+         * iteration cap is a safety valve: if the device never drains (e.g. no
+         * usable output device) we let emulation continue rather than hang. */
+        int spins = 0;
+        while (device != 0 && cpu_running && spins < 250 &&
+               SDL_GetQueuedAudioSize(device) > AUDIO_QUEUE_HIGH_WATER)
+        {
+            SDL_Delay(2);
+            spins++;
+        }
     }
 #endif // PLAYBACK_SUPPORT
 #ifdef FLAC_SUPPORT

@@ -20,7 +20,7 @@ make
 * gcc
 * gcc-c++
 * [optional] flac-devel: needed if you wish to write directly to .flac files
-* [optional] libao-devel: needed if you want support for on-the-fly playback
+* [optional] SDL2: needed if you want support for on-the-fly playback (macOS: `brew install sdl2`; Linux: `SDL2-devel` on RPM systems or `libsdl2-dev` on DEB systems)
 
 ## Usage
 ```bash
