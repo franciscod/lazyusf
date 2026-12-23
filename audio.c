@@ -308,6 +308,17 @@ void StopPlaybackDevice(void)
 #endif
 }
 
+/* Milliseconds of audio queued for the device but not yet heard: how far the
+ * emulation (play_time) runs ahead of the speakers. 0 when not playing back. */
+double AudioQueuedMs(void)
+{
+#ifdef PLAYBACK_SUPPORT
+    if (playingback && device != 0 && device_rate != 0)
+        return SDL_GetQueuedAudioSize(device) * 1000.0 / (device_rate * 4.0);
+#endif
+    return 0.0;
+}
+
 /* Reopen the audio device after a resume. */
 void StartPlaybackDevice(void)
 {

@@ -8,6 +8,7 @@
 #include "psftag.h"
 #include "cpu.h"
 #include "memory.h"
+#include "samples.h"
 #include "usf.h"
 
 uint8_t cpu_running = 0;
@@ -338,6 +339,7 @@ bool usf_init(char fn[])
     cpu_running = fake_seek_stopping = 0;
     play_time = 0.0;
     track_time = 360000;
+    samples_reset();
     enablecompare = enableFIFOfull = -1;
 
     // Allocate main memory after usf loads (to determine ram size)

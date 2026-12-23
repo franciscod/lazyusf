@@ -31,6 +31,7 @@
 #include "memory.h"
 #include "pif.h"
 #include "registers.h"
+#include "samples.h"
 
 void PI_DMA_READ (void)
 {
@@ -67,6 +68,7 @@ void PI_DMA_WRITE (void)
         {
             *(N64MEM+((PI_DRAM_ADDR_REG + i) ^ 3)) =  *PageROM((PI_CART_ADDR_REG + i) ^ 3);
         }
+        samples_on_dma(PI_CART_ADDR_REG, PI_DRAM_ADDR_REG, PI_WR_LEN_REG + 1);
         PI_CART_ADDR_REG += 0x10000000;
 
         PI_STATUS_REG &= ~PI_STATUS_DMA_BUSY;

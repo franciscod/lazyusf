@@ -128,6 +128,7 @@ extern int firstHLE, goldeneye;
 
 
 extern int audio_ucode(OSTask_t *task);
+extern int audio_ucode_abi(OSTask_t *task);
 //extern unsigned char *RDRAM,*DMEM, *IMEM, *ROM;
 //extern unsigned int N64MEM_Pages[0x80];
 

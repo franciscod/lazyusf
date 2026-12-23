@@ -10,6 +10,7 @@ void OpenSound(void);
 void CloseSound(void);
 void StopPlaybackDevice(void);
 void StartPlaybackDevice(void);
+double AudioQueuedMs(void);
 
 extern int8_t useFlac;
 extern int8_t playingback;

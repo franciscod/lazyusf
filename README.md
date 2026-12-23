@@ -26,7 +26,14 @@ make
 ```bash
 lazyusf [OPTIONS] "soundtrack name.miniusf"
 ```
-By default the PCM output is written to "soundtrack name.miniusf.au". For more help run lazyusf without any parameters.
+By default the file is played back. Pass `--export-file` (`-x`) to write the PCM output to "soundtrack name.miniusf.au" instead. For more help run lazyusf without any parameters.
+
+### Muting samples
+While a track plays, lazyusf lists the instrument samples it has heard so far, numbered in the order they first played, 20 to a page. The number row `1`-`0` and the letter row `q`-`p` mute the samples on the current page, `Shift` + the same key solos them (when anything is soloed, only soloed samples are heard), and `[` / `]` switch pages. Muting a sample un-solos it and vice versa. A lit cell is a sample playing right now; red is muted, green soloed, grey silenced by another sample's solo. Shift + the number row assumes a US layout (`!@#$%^&*()`).
+
+Other keys: `space` pause, `n` next track, `b` back, `f` toggle forever (on by default when playing), `x` exit.
+
+`--mute 1,3,5-7` mutes samples from the start, which also works with `--export-file`. Muting works with the default low-level audio emulation (not with `--hle`): lazyusf tracks which RAM buffers hold which sample as the game copies them from the ROM, hands the audio processor silence when it reads a silenced sample, and restarts that voice's ADPCM decoder from a zero state. It is grouped by sample, not by sequence channel.
 
 
 
@@ -36,5 +43,3 @@ Q: The output of Donkey Kong 64 is slower than in the original game.
 A: The USF Set for DK64 was ripped from the PAL version, see [kode54's comment](http://hcs64.com/mboard/forumlong.php?showthread=40219). Lazyusf only takes care of emulating NTSC Roms, hence timings get wrong and DK64 internally samples at 21617 Hz. To fix that, simply enable rounding the samplerate by using the -r option.
 
 ## TODO
-* adapt usage function
-* adapt SIGINT and SIGTERM

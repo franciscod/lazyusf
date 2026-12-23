@@ -39,6 +39,19 @@ static int audio_ucode_detect ( OSTask_t *task )
     }
 }
 
+/* which command format (ABI 1, 2 or 3) an audio task's microcode uses, or 0
+ * if unknown; used outside HLE to read the command list (see samples.c) */
+int audio_ucode_abi ( OSTask_t *task )
+{
+    switch ( audio_ucode_detect ( task ) )
+    {
+    case 1: case 5: return 1;
+    case 2: return 2;
+    case 3: return 3;
+    default: return 0;
+    }
+}
+
 extern void ( *ABI1[0x20] ) ();
 extern void ( *ABI2[0x20] ) ();
 extern void ( *ABI3[0x20] ) ();

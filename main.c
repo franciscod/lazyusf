@@ -17,6 +17,7 @@
 #include "usf.h"
 #include "audio.h"
 #include "memory.h"
+#include "samples.h"
 
 #define VERSION "0.260624.1"
 
@@ -63,7 +64,8 @@ static volatile bool quit_all = false;
 /* set by -L flag */
 static volatile bool loopPlaylist = false;
 
-/* set by --forever flag or 'l' key; persists across tracks */
+/* on by default when playing back (see main), set by --forever or toggled with
+ * the 'f' key; persists across tracks */
 static volatile bool playForever = false;
 
 /* natural track_time saved when entering forever mode, for toggling back */
@@ -80,11 +82,65 @@ static volatile bool redraw_all = false;
  * resume is already being handled there and must not redraw a second time */
 static volatile sig_atomic_t self_suspending = 0;
 
+/* which page of samples the sample keys act on; changed with [ and ] */
+static volatile int sample_page = 0;
+
+#define SAMPLES_PER_PAGE 20
+
+/* one key per sample on the page: the number row then the top letter row.
+ * Shift + the key solos; for the number row that is what shift types on a US
+ * layout, for letters it is the capital on any layout. */
+static const char mute_keys[] = "1234567890qwertyuiop";
+static const char solo_keys[] = "!@#$%^&*()QWERTYUIOP";
+
+/* the line above the status line: one cell per sample key for the current page.
+ * A lit (reverse video) cell is playing right now; colour is the state: red
+ * muted, green soloed, grey silenced because something else is soloed. */
+static void print_samples_line(void)
+{
+    int n = samples_count();
+    int pages = n ? (n + SAMPLES_PER_PAGE - 1) / SAMPLES_PER_PAGE : 1;
+    int page = sample_page;
+    if (page >= pages) page = pages - 1;
+
+    /* the emulation runs ahead of the speakers by the queued audio; look
+     * that far back so the lights match what is heard */
+    double t = play_time - AudioQueuedMs();
+
+    printf("\r\033[K%-12s", "Samples:");
+    for (int k = 0; k < SAMPLES_PER_PAGE; k++) {
+        int idx = page * SAMPLES_PER_PAGE + k;
+        char key = mute_keys[k];
+        if (idx >= n) {
+            printf("  ");
+            continue;
+        }
+        bool on = samples_was_active(idx, t);
+        const char *style;
+        if (samples_is_soloed(idx))
+            style = on ? "1;7;32" : "32";
+        else if (samples_is_muted(idx))
+            style = on ? "1;7;31" : "31";
+        else if (!samples_is_audible(idx))
+            style = on ? "2;7" : "2";
+        else
+            style = on ? "1;7" : "2";
+        printf("\033[%sm%c\033[0m ", style, key);
+    }
+    if (pages > 1)
+        printf("  %d/%d", page + 1, pages);
+}
+
+/* repaint the samples line and the status line below it; the cursor rests at
+ * the end of the status line */
 static void print_status(void)
 {
     if (!isatty(STDOUT_FILENO)) return;
+    printf("\033[F");
+    print_samples_line();
+    printf("\n");
     uint32_t cur_ms = (uint32_t)play_time;
-    const char *hint = "[space] pause  [n] next  [p] previous  [l] forever  [q] quit";
+    const char *hint = "[space] pause  [n] next  [b] back  [f] forever  [x] exit";
     const char *mark = paused ? "  [PAUSED]" : "";
     if (track_time >> (sizeof(uint32_t)*8 - 1)) {
         printf("\r\033[K%s    %u:%02u / Forever%s",
@@ -116,7 +172,7 @@ static void print_track_info(void)
     printf("%-12s%s\033[K\n", "Genre:", genre);
     printf("%-12s%s\033[K\n", "Copyright:", copyright);
     printf("%-12s%s\033[K\n", "Year:", year);
-    printf("\033[K\n");
+    printf("\033[K\n");          /* placeholder for the samples line */
     print_status();
 }
 
@@ -169,17 +225,29 @@ static void *key_reader(void *arg)
                 continue;
             break; /* real EOF or error */
         }
+        const char *m = c ? strchr(mute_keys, c) : NULL;
+        const char *so = c ? strchr(solo_keys, c) : NULL;
+        if (m || so) {
+            int idx = sample_page * SAMPLES_PER_PAGE +
+                      (int)(m ? m - mute_keys : so - solo_keys);
+            if (m) samples_toggle_mute(idx);
+            else   samples_toggle_solo(idx);
+            pthread_mutex_lock(&term_mutex);
+            if (display_ready) print_status();
+            pthread_mutex_unlock(&term_mutex);
+            continue;
+        }
         switch (c) {
         case 'n': case 'N':
             paused = 0;          /* a skip resumes playback */
             StopEmulation();
             break;
-        case 'p': case 'P':
+        case 'b': case 'B':
             paused = 0;          /* a skip resumes playback */
             go_prev = true;
             StopEmulation();
             break;
-        case 'l': case 'L':
+        case 'f': case 'F':
             playForever = !playForever;
             if (playForever) {
                 saved_track_time = track_time & 0x7FFFFFFF;
@@ -197,10 +265,23 @@ static void *key_reader(void *arg)
             if (display_ready) print_status();
             pthread_mutex_unlock(&term_mutex);
             break;
-        case 'q': case 'Q':
+        case 'x': case 'X':
             quit_all = true;
             StopEmulation();
             break;
+        case '[': case ']':
+        {
+            int n = samples_count();
+            int pages = n ? (n + SAMPLES_PER_PAGE - 1) / SAMPLES_PER_PAGE : 1;
+            int page = sample_page;
+            if (page >= pages) page = pages - 1;
+            page += (c == ']') ? 1 : -1;
+            if (page >= 0 && page < pages) sample_page = page;
+            pthread_mutex_lock(&term_mutex);
+            if (display_ready) print_status();
+            pthread_mutex_unlock(&term_mutex);
+            break;
+        }
         }
     }
     return NULL;
@@ -220,7 +301,7 @@ static void *status_thread(void *arg)
             }
         }
         pthread_mutex_unlock(&term_mutex);
-        usleep(250000);
+        usleep(50000);
     }
     return NULL;
 }
@@ -426,7 +507,6 @@ void formatOutFileName(char* path, const char *const format)
 static const struct option long_options[] =
 {
     /* These options set a flag. */
-    {"hle",             no_argument, (int*)&use_audiohle, 1},
 //#ifdef FLAC_SUPPORT
     {"flac",            no_argument, (int*)&useFlac, 1}, // set useFlac to 1 if flac specified
 //#endif
@@ -437,9 +517,9 @@ static const struct option long_options[] =
     {"fade-time",       required_argument, NULL, 0},
 
     {"round-frequency", no_argument,       NULL, 'r'},
-//#ifdef PLAYBACK_SUPPORT
-    {"playback",        no_argument,       NULL, 'p'},
-//#endif
+    {"hle",             no_argument, (int*)&use_audiohle, 1},
+    {"export-file",     no_argument,       NULL, 'x'},
+    {"mute",            required_argument, NULL, 'm'},
     {"interpreter",     no_argument,       NULL, 'i'},
     {"forever",         no_argument,       NULL, 'e'},
     {"double",          no_argument,       NULL, 'd'},
@@ -450,26 +530,34 @@ static const struct option long_options[] =
 
 void usage(char progName[])
 {
-    printf("Usage: %s [OPTIONS] filename\n",progName);
-    printf("\tfilename: A USF or miniUSF file\n");
+    printf("Usage: %s [OPTIONS] filename...\n",progName);
+    printf("\tfilename: one or more USF or miniUSF files\n");
+#ifdef PLAYBACK_SUPPORT
+    printf("\tBy default the files are played back; with --export-file they are written to filename.au instead\n\n");
+#else
     printf("\tThe output is written to filename.au\n\n");
+#endif
 
     printf("\tOptions:\n");
-    printf("\t-o\t\t\t\t specifies output filename; you may use placeholders (e.g. \"%%game%% - %%title%%\", available placeholders listed below)\n");
-    printf("\t-%c\t--%s\t changes sampling rate to a more standard value, rather than the odd values that games use\n",(char)long_options[5].val,long_options[5].name);
-    printf("\t-%c NUM\t--%s NUM\t\t NUM specifies the fade type: 1 - Linear; 2 - Logarithmic; 3 - half of sinewave; default: no fading\n",(char)long_options[2].val,long_options[2].name);
+    printf("\t-x\t--export-file\t\t write to a file instead of playing back (as fast as possible)\n");
+    printf("\t-o NAME\t\t\t\t output filename for --export-file; you may use placeholders (e.g. \"%%game%% - %%title%%\", available placeholders listed below)\n");
+    printf("\t-m LIST\t--mute LIST\t\t mute samples by number, e.g. 1,3,5-7 (numbers as shown while playing)\n");
+    printf("\t-r\t--round-frequency\t changes sampling rate to a more standard value, rather than the odd values that games use\n");
+    printf("\t-f NUM\t--fade-type NUM\t\t NUM specifies the fade type: 1 - Linear; 2 - Logarithmic; 3 - half of sinewave; default: no fading\n");
 #ifdef FLAC_SUPPORT
-    printf("\t \t--%s\t\t\t output is written to FLAC file\n",long_options[1].name);
+    printf("\t \t--flac\t\t\t output is written to FLAC file\n");
 #endif // FLAC_SUPPORT
+    printf("\t \t--hle\t\t\t use high level audio emulation, will speed up emulation, at the expense of accuracy, and potential emulation bugs\n");
+    printf("\t-e\t--forever\t\t play forever (the default when playing back; with --export-file it never ends)\n");
+    printf("\t \t--play-time SEC\t\t set playing duration to SEC seconds\n");
+    printf("\t \t--fade-time SEC\t\t set fading duration to SEC seconds\n");
+    printf("\t-d\t--double\t\t double the playing length read from usf\n");
+    printf("\t-L\t--loop\t\t\t loop the playlist\n");
+    printf("\t-i\t--interpreter\t\t use interpreter, slows down emulation; use it if recompiler (default) fails\n\n");
+
 #ifdef PLAYBACK_SUPPORT
-    printf("\t \t--%s\t\t on-the-fly playback, you might hear some interrupts\n",long_options[6].name);
-#endif // PLAYBACK_SUPPORT
-    printf("\t \t--%s\t\t\t use high level audio emulation, will speed up emulation, at the expense of accuracy, and potential emulation bugs\n",long_options[0].name);
-    printf("\t \t--%s\t\t play forever\n",long_options[8].name);
-    printf("\t \t--%s SEC\t\t set playing duration to SEC seconds\n",long_options[3].name);
-    printf("\t \t--%s SEC\t\t set fading duration to SEC seconds\n",long_options[4].name);
-    printf("\t \t--%s\t\t double the playing length read from usf\n",long_options[9].name);
-    printf("\t \t--%s\t\t use interpreter, slows down emulation; use it if recompiler (default) fails\n\n",long_options[7].name);
+    puts("Keys while playing: space pause, n/b next/back, f toggle forever, 1-0 and q-p mute samples, shift+key solo them, [ and ] previous/next page of samples, x exit\n");
+#endif
 
     puts("Available placeholders for output filename: (each placeholder should only appear once in your output filename)");
 
@@ -500,7 +588,7 @@ int main(int argc, char** argv)
     bool doublePlayLength = false;
 
     int ch;
-    while((ch = getopt_long(argc, argv, "o:f:rpiedLh", long_options, &option_index)) != -1)
+    while((ch = getopt_long(argc, argv, "o:f:m:rxiedLh", long_options, &option_index)) != -1)
     {
         switch (ch)
         {
@@ -522,8 +610,16 @@ int main(int argc, char** argv)
             round_frequency=1;
             break;
 
-        case 'p':
-            playingback=1;
+        case 'x':
+            playingback=0;
+            break;
+
+        case 'm':
+            if(!samples_set_premute(optarg))
+            {
+                printf("Invalid --mute list \"%s\" (expected e.g. 1,3,5-7)\n", optarg);
+                return 1;
+            }
             break;
 
         case 'i':
@@ -572,6 +668,10 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    /* when listening, loop tracks until skipped; an export has to end */
+    if(playingback)
+        playForever = true;
+
     InitAudio();
 
     if(isatty(STDOUT_FILENO))
@@ -613,6 +713,7 @@ int main(int argc, char** argv)
 
         if(usf_init(filename))
         {
+            sample_page = 0;
             saved_track_time = track_time;
             if(playForever)
                 track_time |= 1u << (sizeof(uint32_t)*8 - 1);

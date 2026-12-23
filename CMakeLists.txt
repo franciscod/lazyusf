@@ -69,6 +69,7 @@ set(LAZYUSF_SRC
     memory.c
     pif.c
     psftag.c
+    samples.c
     recompiler_cpu.c
     recompiler_fpu_ops.c
     recompiler_ops.c

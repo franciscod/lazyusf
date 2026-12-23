@@ -7,6 +7,7 @@
 #include "main.h"
 #include "rsp_recompiler_cpu.h"
 #include "registers.h"
+#include "samples.h"
 
 
 uint32_t NoOfMaps, MapsCRC[MaxMaps], Table,ConditionalMove=0;
@@ -208,6 +209,17 @@ void RSP_SP_DMA_READ (void)
     if ((!RSP_Cpu) && ((SP_MEM_ADDR_REG & 0x1000) != 0))
     {
         RSPSetJumpTable();
+    }
+
+    /* per-sample muting / activity: see samples.c */
+    if ((SP_MEM_ADDR_REG & 0x1000) == 0)
+    {
+        for (j = 0; j < Count; j++)
+        {
+            samples_on_rsp_read((SP_DRAM_ADDR_REG & ~7) + j * Skip, DMEM,
+                                ((SP_MEM_ADDR_REG & 0x0FFF) & ~7) + j * Length,
+                                Length);
+        }
     }
 
     SP_DMA_BUSY_REG = 0;

@@ -30,6 +30,7 @@
 #include "main.h"
 #include "audio.h"
 #include "audio_hle.h"
+#include "samples.h"
 #include "interpreter_cpu.h"
 #include "rsp.h"
 #include "tlb.h"
@@ -762,6 +763,13 @@ void RunRsp (void)
             break;
             case 2:
             {
+                if(!use_audiohle)
+                {
+                    /* per-sample muting (low-level RSP only): see samples.c */
+                    OSTask_t *task = (OSTask_t*)(DMEM + 0xFC0);
+                    samples_on_audio_task(task->data_ptr, task->data_size,
+                                          audio_ucode_abi(task));
+                }
 
                 if(use_audiohle)
                 {
