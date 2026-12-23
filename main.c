@@ -225,6 +225,11 @@ static void *status_thread(void *arg)
     return NULL;
 }
 
+/* the signal that asked us to quit; main() re-raises it after cleaning up so
+ * the parent sees we were killed by it (a shell loop stops on Ctrl-C, `&&`
+ * chains do not continue) rather than a normal exit */
+static volatile sig_atomic_t exit_signal = 0;
+
 void sig(int signo)
 {
     switch(signo)
@@ -249,6 +254,7 @@ void sig(int signo)
             _exit(128 + signo);
         }
         quitting = 1;
+        exit_signal = signo;
         quit_all = true;
         StopEmulation();
         break;
@@ -670,6 +676,13 @@ int main(int argc, char** argv)
 
     DoneAudio();
     free(formatStr);
+
+    if(exit_signal)
+    {
+        fflush(stdout);
+        signal(exit_signal, SIG_DFL);
+        raise(exit_signal);
+    }
 
     return 0;
 }
