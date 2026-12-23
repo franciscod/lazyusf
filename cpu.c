@@ -29,7 +29,6 @@
 #include <fenv.h>
 #include "main.h"
 #include "audio.h"
-#include "audio_hle.h"
 #include "samples.h"
 #include "interpreter_cpu.h"
 #include "rsp.h"
@@ -763,37 +762,9 @@ void RunRsp (void)
             break;
             case 2:
             {
-                if(!use_audiohle)
-                {
-                    /* per-sample muting (low-level RSP only): see samples.c */
-                    OSTask_t *task = (OSTask_t*)(DMEM + 0xFC0);
-                    samples_on_audio_task(task->data_ptr, task->data_size,
-                                          audio_ucode_abi(task));
-                }
-
-                if(use_audiohle)
-                {
-                    OSTask_t *task = (OSTask_t*)(DMEM + 0xFC0);
-                    if(audio_ucode(task))
-                    {
-                        break;
-                    }
-
-                }
-                else
-                {
-                    break;
-                }
-
-                SP_STATUS_REG |= (0x0203 );
-                if ((SP_STATUS_REG & SP_STATUS_INTR_BREAK) != 0 )
-                {
-                    MI_INTR_REG |= 1;
-                    CheckInterrupts();
-                }
-
-                return;
-
+                /* audio task: runs on the emulated RSP below; first let the
+                 * per-sample muting rewrite its command list (see samples.c) */
+                samples_on_audio_task();
             }
             break;
             default:

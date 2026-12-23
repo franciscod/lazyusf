@@ -28,9 +28,8 @@ void samples_on_rsp_read(uint32_t dram, uint8_t *dmem, uint32_t dmem_off, uint32
 
 /* hook for every audio task, before the RSP runs it: rewrites the command
  * list so ADPCM decoding of silenced voices restarts from a zero state
- * instead of replaying the sample's loop state. abi is 1, 2 or 3 as
- * returned by audio_ucode_abi(); 0 skips. */
-void samples_on_audio_task(uint32_t data_ptr, uint32_t data_size, int abi);
+ * instead of replaying the sample's loop state */
+void samples_on_audio_task(void);
 
 int  samples_count(void);
 bool samples_is_muted(int idx);    /* muted by the user */

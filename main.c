@@ -517,7 +517,6 @@ static const struct option long_options[] =
     {"fade-time",       required_argument, NULL, 0},
 
     {"round-frequency", no_argument,       NULL, 'r'},
-    {"hle",             no_argument, (int*)&use_audiohle, 1},
     {"export-file",     no_argument,       NULL, 'x'},
     {"mute",            required_argument, NULL, 'm'},
     {"interpreter",     no_argument,       NULL, 'i'},
@@ -547,7 +546,6 @@ void usage(char progName[])
 #ifdef FLAC_SUPPORT
     printf("\t \t--flac\t\t\t output is written to FLAC file\n");
 #endif // FLAC_SUPPORT
-    printf("\t \t--hle\t\t\t use high level audio emulation, will speed up emulation, at the expense of accuracy, and potential emulation bugs\n");
     printf("\t-e\t--forever\t\t play forever (the default when playing back; with --export-file it never ends)\n");
     printf("\t \t--play-time SEC\t\t set playing duration to SEC seconds\n");
     printf("\t \t--fade-time SEC\t\t set fading duration to SEC seconds\n");

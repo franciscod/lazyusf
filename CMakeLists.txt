@@ -54,11 +54,6 @@ endif()
 
 set(LAZYUSF_SRC
     audio.c
-    audio_hle_main.c
-    audio_ucode1.c
-    audio_ucode2.cpp
-    audio_ucode3.cpp
-    audio_ucode3mp3.cpp
     cpu.c
     dma.c
     exception.c

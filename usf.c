@@ -12,7 +12,6 @@
 #include "usf.h"
 
 uint8_t cpu_running = 0;
-uint8_t use_audiohle = 0;
 uint8_t fake_seek_stopping = 0;
 
 // Fade Type: 1: linear; 2: logarithmic; 3: half of a sin wave

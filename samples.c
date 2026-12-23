@@ -297,10 +297,42 @@ static voice_t *voice_slot(uint32_t state, bool create)
     return &voices[nvoices++];
 }
 
-void samples_on_audio_task(uint32_t data_ptr, uint32_t data_size, int abi)
+/* OSTask fields (the task header libultra leaves at DMEM 0xFC0), as byte
+ * offsets of 32-bit words */
+#define TASK_HEADER      0xFC0
+#define TASK_UCODE_DATA  0x18
+#define TASK_DATA_PTR    0x30
+#define TASK_DATA_SIZE   0x34
+
+static uint32_t task_word(uint32_t off)
 {
-    if (abi < 1 || abi > 3)
+    return *(uint32_t *)(DMEM + TASK_HEADER + off);
+}
+
+/* Which audio command-list format the task's microcode uses: 1 (early
+ * libultra, e.g. Mario 64), 2 (later libultra, e.g. Banjo-Kazooie), 3 (the
+ * "n" library, e.g. Zelda, Smash Bros.) or 0 if unknown. Heuristic from
+ * Mupen64's HLE audio plugin: it looks at the microcode's data section. */
+static int audio_abi(void)
+{
+    uint32_t ucode_data = task_word(TASK_UCODE_DATA) & 0x7FFFFF;
+    if (ucode_data + 0x34 > RdramSize)
+        return 0;
+    uint8_t first = *(uint8_t *)(N64MEM + ucode_data);
+    if (first == 0xF)
+        return 0;
+    if (first != 0x1)
+        return 3;
+    return (*(uint32_t *)(N64MEM + ucode_data + 0x30) == 0xF0000F00) ? 1 : 2;
+}
+
+void samples_on_audio_task(void)
+{
+    int abi = audio_abi();
+    if (abi == 0)
         return;
+    uint32_t data_ptr = task_word(TASK_DATA_PTR);
+    uint32_t data_size = task_word(TASK_DATA_SIZE);
     uint8_t op_loadbuff = (abi == 2) ? 0x14 : 0x04;
     const uint8_t op_adpcm = 0x01;
 

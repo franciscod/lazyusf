@@ -6,7 +6,7 @@
 #include <stdbool.h>
 
 extern int8_t round_frequency;
-extern uint8_t cpu_running, use_audiohle, fake_seek_stopping, fade_type;
+extern uint8_t cpu_running, fake_seek_stopping, fade_type;
 extern uint32_t fade_time /*time in miliseconds*/, track_time /*time in miliseconds*/;
 extern double play_time;
 

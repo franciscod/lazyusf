@@ -33,7 +33,7 @@ While a track plays, lazyusf lists the instrument samples it has heard so far, n
 
 Other keys: `space` pause, `n` next track, `b` back, `f` toggle forever (on by default when playing), `x` exit.
 
-`--mute 1,3,5-7` mutes samples from the start, which also works with `--export-file`. Muting works with the default low-level audio emulation (not with `--hle`): lazyusf tracks which RAM buffers hold which sample as the game copies them from the ROM, hands the audio processor silence when it reads a silenced sample, and restarts that voice's ADPCM decoder from a zero state. It is grouped by sample, not by sequence channel.
+`--mute 1,3,5-7` mutes samples from the start, which also works with `--export-file`. Muting works by watching the emulated hardware: lazyusf tracks which RAM buffers hold which sample as the game copies them from the ROM, hands the audio processor silence when it reads a silenced sample, and restarts that voice's ADPCM decoder from a zero state. It is grouped by sample, not by sequence channel.
 
 
 
