@@ -429,9 +429,9 @@ static uint32_t task_word(uint32_t off)
 }
 
 /* Which audio command-list format the task's microcode uses: 1 (early
- * libultra, e.g. Mario 64), 2 (later libultra, e.g. Banjo-Kazooie), 3 (the
- * "n" library, e.g. Zelda, Smash Bros.) or 0 if unknown. Heuristic from
- * Mupen64's HLE audio plugin: it looks at the microcode's data section. */
+ * libultra), 2 (later libultra), 3 (the "n" audio library) or 0 if unknown.
+ * Heuristic from Mupen64's HLE audio plugin: it looks at the microcode's data
+ * section. */
 static int audio_abi(void)
 {
     uint32_t ucode_data = task_word(TASK_UCODE_DATA) & 0x7FFFFF;
