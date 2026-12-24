@@ -96,16 +96,33 @@ static const char solo_keys[] = "!@#$%^&*()QWERTYUIOP";
 /* toggled with 'v': a table of details for the samples on the current page */
 static volatile bool show_details = false;
 
-/* SGR style of sample idx's key cell at audible time t: lit (reverse video)
- * while playing; red muted, green soloed, grey silenced by someone's solo */
-static const char *sample_style(int idx, double t)
+/* what the mute keys act on, toggled with 'c'; channel mode falls back to
+ * samples while channels are not available (see view_kind) */
+static volatile int mute_kind = SAMPLES_KIND_SAMPLE;
+
+/* the kind actually shown and controlled right now */
+static int view_kind(void)
 {
-    bool on = samples_was_active(idx, t);
-    if (samples_is_soloed(idx))
+    return (mute_kind == SAMPLES_KIND_CHANNEL && channels_available())
+           ? SAMPLES_KIND_CHANNEL : SAMPLES_KIND_SAMPLE;
+}
+
+/* how many cells the current kind has */
+static int view_count(int kind)
+{
+    return kind == SAMPLES_KIND_CHANNEL ? SAMPLES_CHANNELS : samples_count();
+}
+
+/* SGR style of a key cell at audible time t: lit (reverse video) while
+ * playing; red muted, green soloed, grey silenced by someone's solo */
+static const char *group_style(int kind, int idx, double t)
+{
+    bool on = group_was_active_at(kind, idx, t);
+    if (group_is_soloed(kind, idx))
         return on ? "1;7;32" : "32";
-    if (samples_is_muted(idx))
+    if (group_is_muted(kind, idx))
         return on ? "1;7;31" : "31";
-    if (!samples_is_audible(idx))
+    if (!group_is_audible(kind, idx))
         return on ? "2;7" : "2";
     return on ? "1;7" : "2";
 }
@@ -117,10 +134,10 @@ static double audible_time(void)
     return play_time - AudioQueuedMs();
 }
 
-/* page shown, clamped to the samples known now */
+/* page shown, clamped to what the current kind has now */
 static int current_page(int *pages_out)
 {
-    int n = samples_count();
+    int n = view_count(view_kind());
     int pages = n ? (n + SAMPLES_PER_PAGE - 1) / SAMPLES_PER_PAGE : 1;
     int page = sample_page;
     if (page >= pages) page = pages - 1;
@@ -133,12 +150,13 @@ static int current_page(int *pages_out)
  * muted, green soloed, grey silenced because something else is soloed. */
 static void print_samples_line(void)
 {
-    int n = samples_count();
+    int kind = view_kind();
+    int n = view_count(kind);
     int pages;
     int page = current_page(&pages);
     double t = audible_time();
 
-    printf("\r\033[K%-12s", "Samples:");
+    printf("\r\033[K%-12s", kind == SAMPLES_KIND_CHANNEL ? "Channels:" : "Samples:");
     for (int k = 0; k < SAMPLES_PER_PAGE; k++) {
         int idx = page * SAMPLES_PER_PAGE + k;
         char key = mute_keys[k];
@@ -146,10 +164,12 @@ static void print_samples_line(void)
             printf("  ");
             continue;
         }
-        printf("\033[%sm%c\033[0m ", sample_style(idx, t), key);
+        printf("\033[%sm%c\033[0m ", group_style(kind, idx, t), key);
     }
-    printf("  [ ] %d/%d  %s[v] details\033[0m", page + 1, pages,
-           show_details ? "\033[7m" : "");
+    printf("  [ ] %d/%d  %s[v] details\033[0m  %s[c] channels\033[0m",
+           page + 1, pages, show_details ? "\033[7m" : "",
+           !channels_available() ? "\033[2m"
+           : kind == SAMPLES_KIND_CHANNEL ? "\033[7m" : "");
 }
 
 /* lines in the live block (samples line, status line, details table) as last
@@ -165,9 +185,36 @@ static const char *note_name(int n, char *buf)
     return buf;
 }
 
+/* one row per channel, under a header; returns lines */
+static int print_channel_details(void)
+{
+    double t = audible_time();
+    int lines = 1;
+    char nb[8];
+
+    printf("\n\r\033[K\033[2m%-5s%-9s%-8s%-7s%s\033[0m",
+           "key", "channel", "notes", "last", "samples");
+    for (int ch = 0; ch < SAMPLES_CHANNELS; ch++) {
+        channel_info_t ci;
+        if (!channel_info(ch, &ci))
+            break;
+        char used[96] = "";
+        int len = 0;
+        for (int k = 0; k < ci.nsamples && len < (int)sizeof(used) - 8; k++)
+            len += sprintf(used + len, "%s%d", k ? "," : "", ci.samples[k] + 1);
+        printf("\n\r\033[K  \033[%sm%c\033[0m  %-9d%-8u%-7s%s",
+               group_style(SAMPLES_KIND_CHANNEL, ch, t), mute_keys[ch], ch + 1,
+               ci.notes, ci.last_key >= 0 ? note_name(ci.last_key, nb) : "-", used);
+        lines++;
+    }
+    return lines;
+}
+
 /* one row per sample on the current page, under a header; returns lines */
 static int print_details(void)
 {
+    if (view_kind() == SAMPLES_KIND_CHANNEL)
+        return print_channel_details();
     int n = samples_count();
     int page = current_page(NULL);
     double t = audible_time();
@@ -198,7 +245,7 @@ static int print_details(void)
             note_name(si.key_base, base);
         }
         printf("\n\r\033[K  \033[%sm%c\033[0m  %-10s%-8s%-15s%-11s%-6s%u",
-               sample_style(idx, t), mute_keys[k], start, bytes, loop, range,
+               group_style(SAMPLES_KIND_SAMPLE, idx, t), mute_keys[k], start, bytes, loop, range,
                base, si.notes);
         lines++;
     }
@@ -330,10 +377,10 @@ static void *key_reader(void *arg)
         const char *m = c ? strchr(mute_keys, c) : NULL;
         const char *so = c ? strchr(solo_keys, c) : NULL;
         if (m || so) {
-            int idx = sample_page * SAMPLES_PER_PAGE +
+            int idx = current_page(NULL) * SAMPLES_PER_PAGE +
                       (int)(m ? m - mute_keys : so - solo_keys);
-            if (m) samples_toggle_mute(idx);
-            else   samples_toggle_solo(idx);
+            if (m) group_mute(view_kind(), idx);
+            else   group_solo(view_kind(), idx);
             pthread_mutex_lock(&term_mutex);
             if (display_ready) print_status();
             pthread_mutex_unlock(&term_mutex);
@@ -361,6 +408,14 @@ static void *key_reader(void *arg)
             if (display_ready) print_status();
             pthread_mutex_unlock(&term_mutex);
             break;
+        case 'c': case 'C':
+            mute_kind = (mute_kind == SAMPLES_KIND_CHANNEL)
+                        ? SAMPLES_KIND_SAMPLE : SAMPLES_KIND_CHANNEL;
+            sample_page = 0;
+            pthread_mutex_lock(&term_mutex);
+            if (display_ready) print_status();
+            pthread_mutex_unlock(&term_mutex);
+            break;
         case 'v': case 'V':
             show_details = !show_details;
             pthread_mutex_lock(&term_mutex);
@@ -379,10 +434,8 @@ static void *key_reader(void *arg)
             break;
         case '[': case ']':
         {
-            int n = samples_count();
-            int pages = n ? (n + SAMPLES_PER_PAGE - 1) / SAMPLES_PER_PAGE : 1;
-            int page = sample_page;
-            if (page >= pages) page = pages - 1;
+            int pages;
+            int page = current_page(&pages);
             page += (c == ']') ? 1 : -1;
             if (page >= 0 && page < pages) sample_page = page;
             pthread_mutex_lock(&term_mutex);
@@ -629,6 +682,7 @@ static const struct option long_options[] =
     {"round-frequency", no_argument,       NULL, 'r'},
     {"export-file",     no_argument,       NULL, 'x'},
     {"mute",            required_argument, NULL, 'm'},
+    {"mute-channels",   required_argument, NULL, 'M'},
     {"interpreter",     no_argument,       NULL, 'i'},
     {"forever",         no_argument,       NULL, 'e'},
     {"double",          no_argument,       NULL, 'd'},
@@ -651,6 +705,7 @@ void usage(char progName[])
     printf("\t-x\t--export-file\t\t write to a file instead of playing back (as fast as possible)\n");
     printf("\t-o NAME\t\t\t\t output filename for --export-file; you may use placeholders (e.g. \"%%game%% - %%title%%\", available placeholders listed below)\n");
     printf("\t-m LIST\t--mute LIST\t\t mute samples by number, e.g. 1,3,5-7 (numbers as shown while playing)\n");
+    printf("\t-M LIST\t--mute-channels LIST\t mute MIDI channels 1-16, e.g. 2-16 (games using libultra's sequence player)\n");
     printf("\t-r\t--round-frequency\t changes sampling rate to a more standard value, rather than the odd values that games use\n");
     printf("\t-f NUM\t--fade-type NUM\t\t NUM specifies the fade type: 1 - Linear; 2 - Logarithmic; 3 - half of sinewave; default: no fading\n");
 #ifdef FLAC_SUPPORT
@@ -664,7 +719,7 @@ void usage(char progName[])
     printf("\t-i\t--interpreter\t\t use interpreter, slows down emulation; use it if recompiler (default) fails\n\n");
 
 #ifdef PLAYBACK_SUPPORT
-    puts("Keys while playing: space pause, n/b next/back, f toggle forever, 1-0 and q-p mute samples, shift+key solo them, [ and ] previous/next page of samples, v sample details, x exit\n");
+    puts("Keys while playing: space pause, n/b next/back, f toggle forever, 1-0 and q-p mute samples, shift+key solo them, [ and ] previous/next page of samples, v details, c switch between muting samples and channels, x exit\n");
 #endif
 
     puts("Available placeholders for output filename: (each placeholder should only appear once in your output filename)");
@@ -696,7 +751,7 @@ int main(int argc, char** argv)
     bool doublePlayLength = false;
 
     int ch;
-    while((ch = getopt_long(argc, argv, "o:f:m:rxiedLh", long_options, &option_index)) != -1)
+    while((ch = getopt_long(argc, argv, "o:f:m:M:rxiedLh", long_options, &option_index)) != -1)
     {
         switch (ch)
         {
@@ -720,6 +775,14 @@ int main(int argc, char** argv)
 
         case 'x':
             playingback=0;
+            break;
+
+        case 'M':
+            if(!channels_set_premute(optarg))
+            {
+                printf("Invalid --mute-channels list \"%s\" (expected e.g. 1,3,5-7)\n", optarg);
+                return 1;
+            }
             break;
 
         case 'm':

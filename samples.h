@@ -16,7 +16,8 @@
  * their first note starts. See samples.c for details.
  */
 
-/* forget all discovered samples and keyboard mutes; called per track */
+/* forget all discovered samples, channels and keyboard mutes; called per
+ * track (--mute and --mute-channels apply again) */
 void samples_reset(void);
 
 /* hook for PI_DMA_WRITE after it copied len bytes from ROM offset rom to
@@ -34,15 +35,8 @@ void samples_on_rsp_read(uint32_t dram, uint8_t *dmem, uint32_t dmem_off, uint32
 void samples_on_audio_task(void);
 
 int  samples_count(void);
-bool samples_is_muted(int idx);    /* muted by the user */
-bool samples_is_soloed(int idx);
-/* what the listener gets: false if muted, or if something is soloed and this
- * sample is not */
-bool samples_is_audible(int idx);
-/* true if a voice decoded the sample shortly before play_time t (pass a t behind
- * play_time to line the display up with what is coming out of the speakers) */
-bool samples_was_active(int idx, double t);
-/* what we know about a sample, for the details view */
+
+/* what the details view knows about a sample */
 #define SAMPLES_KEY_RDRAM 0x80000000u
 typedef struct
 {
@@ -65,12 +59,46 @@ typedef struct
  * sound-bank records */
 bool samples_info(int idx, sample_info_t *out);
 
-/* muting a sample un-solos it and soloing un-mutes it */
-void samples_toggle_mute(int idx);
-void samples_toggle_solo(int idx);
+/* ---- channels: the 16 MIDI channels of libultra's sequence player ---- */
 
-/* parse a --mute list like "1,3,5-7" (1-based sample numbers) to mute those
- * samples in every track as soon as they are discovered; false on bad input */
+#define SAMPLES_CHANNELS 16
+
+/* true once a voice of this track has been traced to its channel; until then
+ * (or for games without libultra's sequence player) only samples can be
+ * muted */
+bool channels_available(void);
+
+#define CHANNEL_INFO_SAMPLES 16
+typedef struct
+{
+    unsigned notes;        /* notes started on the channel so far */
+    int      last_key;     /* MIDI note of the latest, -1 if none */
+    int      nsamples;     /* samples it has played, by index */
+    int      samples[CHANNEL_INFO_SAMPLES];
+} channel_info_t;
+bool channel_info(int ch, channel_info_t *out);
+
+/* ---- muting: kind is a sample (index) or a channel (0-15) ---- */
+
+/* A voice is heard only if its sample and its channel are both audible. Each
+ * kind has its own mutes and solos; when anything of a kind is soloed, only
+ * soloed ones of that kind are heard. Muting un-solos and soloing un-mutes. */
+#define SAMPLES_KIND_SAMPLE  0
+#define SAMPLES_KIND_CHANNEL 1
+
+bool group_is_muted(int kind, int idx);
+bool group_is_soloed(int kind, int idx);
+bool group_is_audible(int kind, int idx);
+/* true if a voice played it shortly before play_time t (pass a t behind
+ * play_time to line the display up with what is coming out of the speakers) */
+bool group_was_active_at(int kind, int idx, double t);
+void group_mute(int kind, int idx);
+void group_solo(int kind, int idx);
+
+/* parse a list like "1,3,5-7" (1-based) of samples (--mute) or channels
+ * (--mute-channels) to mute from the start of every track; false on bad
+ * input */
 bool samples_set_premute(const char *list);
+bool channels_set_premute(const char *list);
 
 #endif

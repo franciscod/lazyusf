@@ -31,7 +31,9 @@ By default the file is played back. Pass `--export-file` (`-x`) to write the PCM
 ### Muting samples
 While a track plays, lazyusf lists the instrument samples it has heard so far, numbered in the order they first played, 20 to a page. The number row `1`-`0` and the letter row `q`-`p` mute the samples on the current page, `Shift` + the same key solos them (when anything is soloed, only soloed samples are heard), and `[` / `]` switch pages. Muting a sample un-solos it and vice versa. A lit cell is a sample playing right now; red is muted, green soloed, grey silenced by another sample's solo. Shift + the number row assumes a US layout (`!@#$%^&*()`).
 
-`v` toggles a table of the current page's samples: ROM start offset, size, loop points, the note range and base note from the game's sound bank (libultra banks only), and how many notes have played on each.
+`c` switches the keys between muting samples and muting the song's 16 MIDI channels (`1`-`0`, `q`-`y`). Channels come from libultra's sequence player, so they are only available once lazyusf has traced a playing note back to its channel; until then, and for games with their own sound driver, the keys stay on samples. Both kinds keep their own mutes and solos, and a note is only heard if its sample and its channel are both audible. `--mute-channels 2-16` mutes channels from the start, e.g. for exports.
+
+`v` toggles a table of the current page's samples (or of the channels, with the samples each has played): ROM start offset, size, loop points, the note range and base note from the game's sound bank (libultra banks only), and how many notes have played on each.
 
 Other keys: `space` pause, `n` next track, `b` back, `f` toggle forever (on by default when playing), `x` exit.
 

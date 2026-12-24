@@ -28,11 +28,18 @@
  * keyed by ROM address. Data already resident in RDRAM is keyed by its RDRAM
  * address instead.
  *
- * For a silenced voice we (1) set INIT and clear LOOP on its ADPCM commands so
- * the decoder starts from a zero state rather than its history or the
- * sample's loop state, and (2) remember the RDRAM ranges its LOADBUFFs fetch
- * and hand the RSP zeros when it DMAs them. RDRAM itself is never modified,
- * so mute/unmute take effect on the next audio frame.
+ * Channels come from libultra's sequence player (see find_channel()): at a
+ * note start we follow the voice's decoder state to the synthesizer's
+ * physical voice and from there to the player's voice state, which records
+ * the MIDI channel. If that fails the voice simply has no channel, and when
+ * no voice of a track resolves, channel mode is unavailable.
+ *
+ * A voice is heard only if both its sample and its channel are audible. For
+ * a silenced voice we (1) set INIT and clear LOOP on its ADPCM commands so the
+ * decoder starts from a zero state rather than its history or the sample's
+ * loop state, and (2) remember the RDRAM ranges its LOADBUFFs fetch and hand
+ * the RSP zeros when it DMAs them. RDRAM itself is never modified, so
+ * mute/unmute take effect on the next audio frame.
  */
 
 #define SAMPLES_MAX      256
@@ -56,24 +63,39 @@
  * looks this far into the past) plus the activity window. */
 #define BUCKET_MS        10.0
 #define NBUCKETS         128
-/* a sample counts as playing if a voice decoded it within this window; voices
- * decode once per audio frame (~16-20ms) */
+/* something counts as playing if a voice decoded it within this window;
+ * voices decode once per audio frame (~16-20ms) */
 #define ACTIVE_WINDOW_MS 60.0
 
 /* ADPCM command flags */
 #define A_INIT 1
 #define A_LOOP 2
 
+/* what can be muted or soloed: a sample or a channel */
 typedef struct
 {
-    uint32_t key;          /* ROM offset of the sample start, or KEY_RDRAM | dram */
     bool     muted, soloed;
+    /* hits[b % NBUCKETS] == b + 1 if a voice decoded it in bucket b */
+    uint32_t hits[NBUCKETS];
+} group_t;
+
+typedef struct
+{
+    group_t  g;
+    uint32_t key;          /* ROM offset of the sample start, or KEY_RDRAM | dram */
     unsigned notes;
+    int      last_channel; /* channel of its latest note, -1 if unknown */
     bool     bank_searched;
     sample_info_t bank;    /* the sound-bank fields of sample_info_t */
-    /* hits[b % NBUCKETS] == b + 1 if a voice decoded the sample in bucket b */
-    uint32_t hits[NBUCKETS];
 } sample_t;
+
+typedef struct
+{
+    group_t  g;
+    unsigned notes;
+    int      last_key;
+    uint8_t  used[SAMPLES_MAX / 8];   /* bitmap of sample indices played */
+} channel_t;
 
 /* an RDRAM range that last received ROM bytes [rom, rom + len) */
 typedef struct
@@ -81,11 +103,14 @@ typedef struct
     uint32_t dram, len, rom;
 } buffer_t;
 
-/* a voice, by decoder state address, and the sample (index) it plays */
+/* a voice, by decoder state address */
 typedef struct
 {
     uint32_t state;
     int      sample;       /* -1 until we see a note start */
+    int      channel;      /* -1 if unknown */
+    uint32_t pvoice_ref;   /* RDRAM address of the physical voice's pointer to
+                            * this decoder state, 0 until found */
 } voice_t;
 
 /* an RDRAM range a silenced voice loads in the current audio frame */
@@ -97,6 +122,9 @@ typedef struct
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static sample_t samples[SAMPLES_MAX];
 static int nsamples = 0;
+static channel_t channels[SAMPLES_CHANNELS];
+static bool channels_found = false;
+static uint32_t pool_lo = 0, pool_hi = 0;   /* where voice states were found */
 static buffer_t buffers[BUFFERS_MAX];
 static int nbuffers = 0;
 static voice_t voices[VOICES_MAX];
@@ -104,6 +132,7 @@ static int nvoices = 0;
 static range_t silent[SILENT_MAX];
 static int nsilent = 0;
 static bool premute[PREMUTE_MAX];
+static bool premute_channel[SAMPLES_CHANNELS];
 
 void samples_reset(void)
 {
@@ -112,6 +141,11 @@ void samples_reset(void)
     nbuffers = 0;
     nvoices = 0;
     nsilent = 0;
+    memset(channels, 0, sizeof(channels));
+    for (int c = 0; c < SAMPLES_CHANNELS; c++)
+        channels[c].g.muted = premute_channel[c];
+    channels_found = false;
+    pool_lo = pool_hi = 0;
     pthread_mutex_unlock(&lock);
 }
 
@@ -161,6 +195,66 @@ static uint32_t key_at_dram(uint32_t dram)
     return KEY_RDRAM | dram;
 }
 
+/* ---- mute groups ----------------------------------------------------------- */
+
+static bool group_audible(const group_t *g, bool solo_active)
+{
+    return !g->muted && (!solo_active || g->soloed);
+}
+
+static void group_hit(group_t *g)
+{
+    uint32_t b = (uint32_t)(play_time / BUCKET_MS);
+    g->hits[b % NBUCKETS] = b + 1;
+}
+
+static bool group_was_active(const group_t *g, double t)
+{
+    if (t < 0)
+        return false;
+    int64_t tb = (int64_t)(t / BUCKET_MS);
+    int window = (int)(ACTIVE_WINDOW_MS / BUCKET_MS);
+    for (int k = 0; k <= window && tb - k >= 0; k++)
+    {
+        uint32_t bb = (uint32_t)(tb - k);
+        if (g->hits[bb % NBUCKETS] == bb + 1)
+            return true;
+    }
+    return false;
+}
+
+/* mute and solo are exclusive: a muted solo would be a green cell that
+ * plays nothing */
+static void group_toggle_mute(group_t *g)
+{
+    g->muted = !g->muted;
+    if (g->muted)
+        g->soloed = false;
+}
+
+static void group_toggle_solo(group_t *g)
+{
+    g->soloed = !g->soloed;
+    if (g->soloed)
+        g->muted = false;
+}
+
+static bool samples_solo_active(void)
+{
+    for (int k = 0; k < nsamples; k++)
+        if (samples[k].g.soloed)
+            return true;
+    return false;
+}
+
+static bool channels_solo_active(void)
+{
+    for (int c = 0; c < SAMPLES_CHANNELS; c++)
+        if (channels[c].g.soloed)
+            return true;
+    return false;
+}
+
 /* ---- samples and voices ------------------------------------------------ */
 
 /* the sample starting at key, numbering it on first sight */
@@ -177,7 +271,8 @@ static int sample_for_start(uint32_t key)
     sample_t *s = &samples[nsamples];
     memset(s, 0, sizeof(*s));
     s->key = key;
-    s->muted = nsamples < PREMUTE_MAX && premute[nsamples];
+    s->last_channel = -1;
+    s->g.muted = nsamples < PREMUTE_MAX && premute[nsamples];
     return nsamples++;
 }
 
@@ -188,27 +283,126 @@ static voice_t *voice_for_state(uint32_t state)
             return &voices[k];
     if (nvoices == VOICES_MAX)
         return NULL;
-    voices[nvoices] = (voice_t){ state, -1 };
+    voices[nvoices] = (voice_t){ state, -1, -1, 0 };
     return &voices[nvoices++];
 }
 
-static bool any_soloed(void)
+static uint32_t rd32(uint32_t a) { return *(uint32_t *)(N64MEM + (a & 0x7FFFFF)); }
+static uint8_t  rd8(uint32_t a)  { return N64MEM[(a & 0x7FFFFF) ^ 3]; }
+
+static bool is_ptr(uint32_t p)
 {
-    for (int k = 0; k < nsamples; k++)
-        if (samples[k].soloed)
-            return true;
-    return false;
+    return (p >> 24) == 0x80 && (p & 0xFFFFFF) < RdramSize;
 }
 
-static bool audible(const sample_t *s, bool solo_active)
+/* ---- channels (libultra sequence player) ---------------------------------- */
+
+/*
+ * libultra keeps, for every note the sequence player starts,
+ *
+ *   ALVoiceState { ALVoice voice; ALSound *sound; ALMicroTime envEndTime;
+ *                  f32 pitch, vibrato; u8 envGain, channel, key, velocity; ... }
+ *   ALVoice      { ALLink node; PVoice *pvoice; ... }      (pvoice at +8)
+ *
+ * so the channel byte sits 0x11 bytes after the sound pointer, which sits
+ * 0x14 bytes after the pvoice pointer. The synthesizer's PVoice holds a
+ * pointer to its ADPCM decoder state somewhere in its first 0x40 bytes; that
+ * state address is what identifies voices in the command list.
+ *
+ * To check we found the right record, the sound's wavetable must start at
+ * the sample the voice just started playing.
+ */
+#define VS_SOUND_AFTER_PVOICE  0x14
+#define VS_CHANNEL_AFTER_SOUND 0x11
+#define VS_KEY_AFTER_SOUND     0x12
+#define PVOICE_REF_MAX         0x40
+#define POOL_MARGIN            0x800
+
+/* does the voice-state field at a (its pvoice pointer) describe sample key? */
+static bool voice_state_matches(uint32_t a, uint32_t key)
 {
-    return !s->muted && (!solo_active || s->soloed);
+    uint32_t sound = rd32(a + VS_SOUND_AFTER_PVOICE);
+    if (!is_ptr(sound))
+        return false;
+    uint32_t wave = rd32((sound & 0x7FFFFF) + 8);
+    if (!is_ptr(wave))
+        return false;
+    uint32_t base = rd32(wave & 0x7FFFFF);
+    uint32_t b = (key & KEY_RDRAM) ? (base & 0x7FFFFF) : (base & 0x0FFFFFFF);
+    uint32_t k = (key & KEY_RDRAM) ? (key & 0x7FFFFF) : key;
+    /* the load address of a note start can be a few bytes off the
+     * wavetable's base (alignment) */
+    return (b > k ? b - k : k - b) < START_SLOP;
 }
 
-static void mark_hit(sample_t *s)
+/* search [lo, hi) for a voice state whose pvoice pointer points just before
+ * ref (within PVOICE_REF_MAX) and that plays sample key; returns its address */
+static uint32_t scan_voice_states(uint32_t lo, uint32_t hi, uint32_t ref, uint32_t key)
 {
-    uint32_t b = (uint32_t)(play_time / BUCKET_MS);
-    s->hits[b % NBUCKETS] = b + 1;
+    uint32_t top = 0x80000000u | ref;
+    uint32_t bottom = top - PVOICE_REF_MAX;
+    for (uint32_t a = lo; a + 0x20 <= hi; a += 4)
+    {
+        uint32_t w = rd32(a);
+        if (w >= bottom && w <= top && !(w & 3) && voice_state_matches(a, key))
+            return a;
+    }
+    return 0;
+}
+
+/* the MIDI channel (0-15) voice v plays sample key on, or -1 */
+static int find_channel(voice_t *v, uint32_t key)
+{
+    uint32_t want = 0x80000000u | v->state;
+    uint32_t vs = 0;
+
+    /* known physical voice: look in the voice-state pool first */
+    if (v->pvoice_ref)
+    {
+        if (pool_hi)
+            vs = scan_voice_states(pool_lo, pool_hi, v->pvoice_ref, key);
+        if (!vs)
+            vs = scan_voice_states(0, RdramSize, v->pvoice_ref, key);
+    }
+    else
+    {
+        /* every RDRAM word pointing at the decoder state is a candidate for
+         * the physical voice's reference to it */
+        for (uint32_t r = 0; r + 4 <= RdramSize && !vs; r += 4)
+        {
+            if (rd32(r) != want)
+                continue;
+            vs = scan_voice_states(pool_hi ? pool_lo : 0, pool_hi ? pool_hi : RdramSize, r, key);
+            if (!vs && pool_hi)
+                vs = scan_voice_states(0, RdramSize, r, key);
+            if (vs)
+                v->pvoice_ref = r;
+        }
+    }
+    if (!vs)
+        return -1;
+
+    if (!pool_hi)
+    {
+        pool_lo = vs > POOL_MARGIN ? vs - POOL_MARGIN : 0;
+        pool_hi = vs + POOL_MARGIN;
+    }
+    else
+    {
+        if (vs < pool_lo + POOL_MARGIN / 2)
+            pool_lo = vs > POOL_MARGIN ? vs - POOL_MARGIN : 0;
+        if (vs + POOL_MARGIN / 2 > pool_hi)
+            pool_hi = vs + POOL_MARGIN;
+    }
+    if (pool_hi > RdramSize)
+        pool_hi = RdramSize;
+
+    uint32_t sound = vs + VS_SOUND_AFTER_PVOICE;
+    int ch = rd8(sound + VS_CHANNEL_AFTER_SOUND);
+    if (ch >= SAMPLES_CHANNELS)
+        return -1;
+    channels[ch].last_key = rd8(sound + VS_KEY_AFTER_SOUND);
+    return ch;
 }
 
 /* ---- the audio command list -------------------------------------------- */
@@ -259,7 +453,8 @@ void samples_on_audio_task(void)
     const uint8_t op_loadbuff = (abi == 2) ? 0x14 : 0x04;
     const uint8_t op_adpcm = 0x01;
     const uint8_t op_setbuff = 0x08;   /* ABI 1 only: sets LOADBUFF's count */
-    bool solo_active = any_soloed();
+    bool sample_solo = samples_solo_active();
+    bool channel_solo = channels_solo_active();
 
     uint32_t setbuff_count = 0;
     bool loaded = false;               /* a LOADBUFF since the last ADPCM */
@@ -287,19 +482,45 @@ void samples_on_audio_task(void)
             uint32_t flags = (abi == 3) ? (*w1 >> 28) : ((*w0 >> 16) & 0xFF);
             voice_t *v = voice_for_state(state);
 
-            /* a note start names the sample this voice plays from now on */
+            /* a note start names the sample (and channel) this voice plays
+             * from now on */
             if (v && (flags & A_INIT) && loaded)
             {
-                v->sample = sample_for_start(key_at_dram(load_dram));
+                uint32_t key = key_at_dram(load_dram);
+                v->sample = sample_for_start(key);
+                v->channel = find_channel(v, key);
                 if (v->sample >= 0)
-                    samples[v->sample].notes++;
+                {
+                    sample_t *s = &samples[v->sample];
+                    s->notes++;
+                    /* a sample is normally played by one channel, so if the
+                     * lookup failed, guess the one it last played on rather
+                     * than letting the note slip past channel mutes */
+                    if (v->channel < 0)
+                        v->channel = s->last_channel;
+                    else
+                        s->last_channel = v->channel;
+                }
+                if (v->channel >= 0)
+                {
+                    channel_t *c = &channels[v->channel];
+                    channels_found = true;
+                    c->notes++;
+                    if (v->sample >= 0)
+                        c->used[v->sample / 8] |= 1 << (v->sample % 8);
+                }
             }
 
             if (v && v->sample >= 0)
             {
                 sample_t *s = &samples[v->sample];
-                mark_hit(s);
-                if (!audible(s, solo_active))
+                channel_t *c = v->channel >= 0 ? &channels[v->channel] : NULL;
+                group_hit(&s->g);
+                if (c)
+                    group_hit(&c->g);
+                bool heard = group_audible(&s->g, sample_solo) &&
+                             (c ? group_audible(&c->g, channel_solo) : !channel_solo);
+                if (!heard)
                 {
                     if (abi == 3)   /* flags in the top nibble of word 1 */
                         *w1 = (*w1 & ~((uint32_t)A_LOOP << 28)) | ((uint32_t)A_INIT << 28);
@@ -348,13 +569,7 @@ void samples_on_rsp_read(uint32_t dram, uint8_t *dmem, uint32_t dmem_off, uint32
  * use other formats and simply show no bank details.
  */
 
-static uint32_t rd32(uint32_t a) { return *(uint32_t *)(N64MEM + (a & 0x7FFFFF)); }
-static uint8_t  rd8(uint32_t a)  { return N64MEM[(a & 0x7FFFFF) ^ 3]; }
 
-static bool is_ptr(uint32_t p)
-{
-    return (p >> 24) == 0x80 && (p & 0xFFFFFF) < RdramSize;
-}
 
 /* a pointer to the ALSound whose wave field points at the wavetable wt */
 static uint32_t find_sound(uint32_t wt)
@@ -449,9 +664,12 @@ bool samples_info(int idx, sample_info_t *out)
 
 /* ---- UI -------------------------------------------------------------------- */
 
-static sample_t *by_index(int idx)
+/* the group for (kind, idx), or NULL; call with the lock held */
+static group_t *group_at(int kind, int idx)
 {
-    return (idx >= 0 && idx < nsamples) ? &samples[idx] : NULL;
+    if (kind == SAMPLES_KIND_CHANNEL)
+        return (channels_found && idx >= 0 && idx < SAMPLES_CHANNELS) ? &channels[idx].g : NULL;
+    return (idx >= 0 && idx < nsamples) ? &samples[idx].g : NULL;
 }
 
 int samples_count(void)
@@ -462,87 +680,89 @@ int samples_count(void)
     return n;
 }
 
-bool samples_is_muted(int idx)
+bool channels_available(void)
 {
     pthread_mutex_lock(&lock);
-    sample_t *s = by_index(idx);
-    bool r = s && s->muted;
+    bool r = channels_found;
     pthread_mutex_unlock(&lock);
     return r;
 }
 
-bool samples_is_soloed(int idx)
+bool group_is_muted(int kind, int idx)
 {
     pthread_mutex_lock(&lock);
-    sample_t *s = by_index(idx);
-    bool r = s && s->soloed;
+    group_t *g = group_at(kind, idx);
+    bool r = g && g->muted;
     pthread_mutex_unlock(&lock);
     return r;
 }
 
-bool samples_is_audible(int idx)
+bool group_is_soloed(int kind, int idx)
 {
     pthread_mutex_lock(&lock);
-    sample_t *s = by_index(idx);
-    bool r = s && audible(s, any_soloed());
+    group_t *g = group_at(kind, idx);
+    bool r = g && g->soloed;
     pthread_mutex_unlock(&lock);
     return r;
 }
 
-bool samples_was_active(int idx, double t)
+bool group_is_audible(int kind, int idx)
 {
-    bool r = false;
-    if (t < 0)
-        return false;
     pthread_mutex_lock(&lock);
-    sample_t *s = by_index(idx);
-    if (s)
+    group_t *g = group_at(kind, idx);
+    bool solo = kind == SAMPLES_KIND_CHANNEL ? channels_solo_active() : samples_solo_active();
+    bool r = g && group_audible(g, solo);
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+bool group_was_active_at(int kind, int idx, double t)
+{
+    pthread_mutex_lock(&lock);
+    group_t *g = group_at(kind, idx);
+    bool r = g && group_was_active(g, t);
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+void group_mute(int kind, int idx)
+{
+    pthread_mutex_lock(&lock);
+    group_t *g = group_at(kind, idx);
+    if (g)
+        group_toggle_mute(g);
+    pthread_mutex_unlock(&lock);
+}
+
+void group_solo(int kind, int idx)
+{
+    pthread_mutex_lock(&lock);
+    group_t *g = group_at(kind, idx);
+    if (g)
+        group_toggle_solo(g);
+    pthread_mutex_unlock(&lock);
+}
+
+bool channel_info(int ch, channel_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&lock);
+    bool ok = channels_found && ch >= 0 && ch < SAMPLES_CHANNELS;
+    if (ok)
     {
-        int64_t tb = (int64_t)(t / BUCKET_MS);
-        int window = (int)(ACTIVE_WINDOW_MS / BUCKET_MS);
-        for (int k = 0; k <= window && tb - k >= 0; k++)
-        {
-            uint32_t bb = (uint32_t)(tb - k);
-            if (s->hits[bb % NBUCKETS] == bb + 1)
-            {
-                r = true;
-                break;
-            }
-        }
+        const channel_t *c = &channels[ch];
+        out->notes = c->notes;
+        out->last_key = c->notes ? c->last_key : -1;
+        for (int k = 0; k < nsamples && out->nsamples < CHANNEL_INFO_SAMPLES; k++)
+            if (c->used[k / 8] & (1 << (k % 8)))
+                out->samples[out->nsamples++] = k;
     }
     pthread_mutex_unlock(&lock);
-    return r;
+    return ok;
 }
 
-void samples_toggle_mute(int idx)
-{
-    pthread_mutex_lock(&lock);
-    sample_t *s = by_index(idx);
-    if (s)
-    {
-        /* mute and solo are exclusive: a muted solo would be a green cell
-         * that plays nothing */
-        s->muted = !s->muted;
-        if (s->muted)
-            s->soloed = false;
-    }
-    pthread_mutex_unlock(&lock);
-}
-
-void samples_toggle_solo(int idx)
-{
-    pthread_mutex_lock(&lock);
-    sample_t *s = by_index(idx);
-    if (s)
-    {
-        s->soloed = !s->soloed;
-        if (s->soloed)
-            s->muted = false;
-    }
-    pthread_mutex_unlock(&lock);
-}
-
-bool samples_set_premute(const char *list)
+/* parse "1,3,5-7" into flags[0..max-1] (1-based numbers in the list) */
+static bool parse_list(const char *list, bool *flags, int max)
 {
     const char *p = list;
     while (*p)
@@ -561,12 +781,22 @@ bool samples_set_premute(const char *list)
                 return false;
             p = e;
         }
-        for (long n = lo; n <= hi && n <= PREMUTE_MAX; n++)
-            premute[n - 1] = true;
+        for (long n = lo; n <= hi && n <= max; n++)
+            flags[n - 1] = true;
         if (*p == ',')
             p++;
         else if (*p)
             return false;
     }
     return true;
+}
+
+bool samples_set_premute(const char *list)
+{
+    return parse_list(list, premute, PREMUTE_MAX);
+}
+
+bool channels_set_premute(const char *list)
+{
+    return parse_list(list, premute_channel, SAMPLES_CHANNELS);
 }
