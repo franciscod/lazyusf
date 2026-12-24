@@ -7,12 +7,13 @@
 /*
  * Per-sample muting that works with low-level RSP emulation.
  *
- * N64 sound drivers copy instrument sample data from cartridge ROM into RDRAM
- * cache buffers, and the audio microcode on the RSP reads it from there. We
- * watch both: ROM -> RDRAM copies tell us which sample each buffer holds,
- * RSP reads of those buffers tell us which samples are playing, and for a
- * silenced sample the RSP is handed zeros. Samples are numbered in the order
- * the RSP first reads them. See samples.c for details.
+ * Every audio frame the game hands the RSP a command list in which each
+ * playing voice loads compressed sample data (LOADBUFF) and decodes it
+ * (ADPCM). We read that list before the RSP runs it: a voice is identified by
+ * its decoder state address and a sample by the address a note starts at, so
+ * we know which sample every voice is playing. Silenced voices get zeros for
+ * their sample data and a decoder reset. Samples are numbered in the order
+ * their first note starts. See samples.c for details.
  */
 
 /* forget all discovered samples and keyboard mutes; called per track */
@@ -23,12 +24,13 @@ void samples_reset(void);
 void samples_on_dma(uint32_t rom, uint32_t dram, uint32_t len);
 
 /* hook for RSP DMA reads after len bytes were copied from RDRAM offset dram to
- * DMEM offset dmem_off; zeroes the parts that belong to silenced samples */
+ * DMEM offset dmem_off; zeroes what silenced voices load in this frame */
 void samples_on_rsp_read(uint32_t dram, uint8_t *dmem, uint32_t dmem_off, uint32_t len);
 
-/* hook for every audio task, before the RSP runs it: rewrites the command
- * list so ADPCM decoding of silenced voices restarts from a zero state
- * instead of replaying the sample's loop state */
+/* hook for every audio task, before the RSP runs it: works out which sample
+ * each voice plays, and for silenced voices rewrites the command list so the
+ * ADPCM decoder restarts from a zero state instead of replaying the sample's
+ * loop state */
 void samples_on_audio_task(void);
 
 int  samples_count(void);
@@ -37,7 +39,7 @@ bool samples_is_soloed(int idx);
 /* what the listener gets: false if muted, or if something is soloed and this
  * sample is not */
 bool samples_is_audible(int idx);
-/* true if the RSP read the sample shortly before play_time t (pass a t behind
+/* true if a voice decoded the sample shortly before play_time t (pass a t behind
  * play_time to line the display up with what is coming out of the speakers) */
 bool samples_was_active(int idx, double t);
 /* muting a sample un-solos it and soloing un-mutes it */
