@@ -37,16 +37,19 @@
  * A voice is heard only if both its sample and its channel are audible. For
  * a silenced voice we (1) set INIT and clear LOOP on its ADPCM commands so the
  * decoder starts from a zero state rather than its history or the sample's
- * loop state, and (2) remember the RDRAM ranges its LOADBUFFs fetch and hand
- * the RSP zeros when it DMAs them. RDRAM itself is never modified, so
- * mute/unmute take effect on the next audio frame.
+ * loop state, and (2) mark its LOADBUFFs as silenced and hand the RSP zeros
+ * when it performs them. Loads are matched to the RSP's DMAs by their order in
+ * the command list, not just by address: two voices playing the same sample in
+ * step load the very same bytes, and only the silenced one may get zeros.
+ * RDRAM itself is never modified, so mute/unmute take effect on the next
+ * audio frame.
  */
 
 #define SAMPLES_MAX      256
 #define PREMUTE_MAX      SAMPLES_MAX
 #define BUFFERS_MAX      128
 #define VOICES_MAX       64
-#define SILENT_MAX       256
+#define LOADS_MAX        512
 
 /* PI DMAs larger than this are bulk loads (sound banks, sequences, code)
  * rather than streamed sample chunks */
@@ -113,11 +116,13 @@ typedef struct
                             * this decoder state, 0 until found */
 } voice_t;
 
-/* an RDRAM range a silenced voice loads in the current audio frame */
+/* a LOADBUFF of the current audio frame's command list, in order */
 typedef struct
 {
     uint32_t dram, len;
-} range_t;
+    bool     silent;       /* belongs to a silenced voice */
+    bool     done;         /* the RSP has performed it */
+} load_t;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static sample_t samples[SAMPLES_MAX];
@@ -129,8 +134,10 @@ static buffer_t buffers[BUFFERS_MAX];
 static int nbuffers = 0;
 static voice_t voices[VOICES_MAX];
 static int nvoices = 0;
-static range_t silent[SILENT_MAX];
-static int nsilent = 0;
+static load_t loads[LOADS_MAX];
+static int nloads = 0;
+static int load_next = 0;      /* first load the RSP may not have done yet */
+static int load_last = -1;     /* the load the RSP performed most recently */
 static bool premute[PREMUTE_MAX];
 static bool premute_channel[SAMPLES_CHANNELS];
 
@@ -140,7 +147,9 @@ void samples_reset(void)
     nsamples = 0;
     nbuffers = 0;
     nvoices = 0;
-    nsilent = 0;
+    nloads = 0;
+    load_next = 0;
+    load_last = -1;
     memset(channels, 0, sizeof(channels));
     for (int c = 0; c < SAMPLES_CHANNELS; c++)
         channels[c].g.muted = premute_channel[c];
@@ -443,7 +452,9 @@ void samples_on_audio_task(void)
     uint32_t data_size = task_word(TASK_DATA_SIZE);
 
     pthread_mutex_lock(&lock);
-    nsilent = 0;
+    nloads = 0;
+    load_next = 0;
+    load_last = -1;
     if (abi == 0 || data_size > 0x10000 || data_ptr + data_size > RdramSize)
     {
         pthread_mutex_unlock(&lock);
@@ -458,7 +469,8 @@ void samples_on_audio_task(void)
 
     uint32_t setbuff_count = 0;
     bool loaded = false;               /* a LOADBUFF since the last ADPCM */
-    uint32_t load_dram = 0, load_len = 0;
+    uint32_t load_dram = 0;
+    int load_idx = -1;                 /* that LOADBUFF in loads[], or -1 */
 
     for (uint32_t i = 0; i + 8 <= data_size; i += 8)
     {
@@ -474,7 +486,13 @@ void samples_on_audio_task(void)
         {
             loaded = true;
             load_dram = *w1 & 0xFFFFFF;
-            load_len = (abi == 1) ? setbuff_count : (*w0 >> 12) & 0xFFF;
+            uint32_t len = (abi == 1) ? setbuff_count : (*w0 >> 12) & 0xFFF;
+            load_idx = -1;
+            if (nloads < LOADS_MAX)
+            {
+                load_idx = nloads;
+                loads[nloads++] = (load_t){ load_dram, len, false, false };
+            }
         }
         else if (op == op_adpcm)
         {
@@ -526,8 +544,8 @@ void samples_on_audio_task(void)
                         *w1 = (*w1 & ~((uint32_t)A_LOOP << 28)) | ((uint32_t)A_INIT << 28);
                     else            /* flags in bits 16-23 of word 0 */
                         *w0 = (*w0 & ~((uint32_t)A_LOOP << 16)) | ((uint32_t)A_INIT << 16);
-                    if (loaded && load_len && nsilent < SILENT_MAX)
-                        silent[nsilent++] = (range_t){ load_dram, load_len };
+                    if (loaded && load_idx >= 0)
+                        loads[load_idx].silent = true;
                 }
             }
             loaded = false;
@@ -541,11 +559,30 @@ void samples_on_audio_task(void)
 void samples_on_rsp_read(uint32_t dram, uint8_t *dmem, uint32_t dmem_off, uint32_t len)
 {
     pthread_mutex_lock(&lock);
-    for (int k = 0; k < nsilent; k++)
+    /* The RSP performs the LOADBUFFs in command-list order, each as a DMA
+     * from the 8-byte aligned load address. Other DMAs (the command list
+     * itself, decoder state, ...) match no load and are left alone. */
+    const load_t *l = NULL;
+    for (int k = load_next; k < nloads; k++)
     {
-        uint32_t lo = dram > silent[k].dram ? dram : silent[k].dram;
-        uint32_t hi = dram + len < silent[k].dram + silent[k].len
-                    ? dram + len : silent[k].dram + silent[k].len;
+        if (!loads[k].done && (loads[k].dram & ~7u) == dram)
+        {
+            loads[k].done = true;
+            load_next = k + 1;
+            load_last = k;
+            l = &loads[k];
+            break;
+        }
+    }
+    /* a load split over several DMAs: the later pieces continue the last one */
+    if (!l && load_last >= 0 && dram > loads[load_last].dram &&
+        dram < loads[load_last].dram + loads[load_last].len)
+        l = &loads[load_last];
+
+    if (l && l->silent)
+    {
+        uint32_t lo = dram > l->dram ? dram : l->dram;
+        uint32_t hi = dram + len < l->dram + l->len ? dram + len : l->dram + l->len;
         /* DMEM is stored word-swapped like RDRAM, hence the ^ 3 */
         for (uint32_t r = lo; r < hi; r++)
             dmem[((dmem_off + (r - dram)) & 0xFFF) ^ 3] = 0;
