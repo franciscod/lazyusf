@@ -42,6 +42,29 @@ bool samples_is_audible(int idx);
 /* true if a voice decoded the sample shortly before play_time t (pass a t behind
  * play_time to line the display up with what is coming out of the speakers) */
 bool samples_was_active(int idx, double t);
+/* what we know about a sample, for the details view */
+#define SAMPLES_KEY_RDRAM 0x80000000u
+typedef struct
+{
+    uint32_t key;          /* ROM offset of the sample start, or
+                            * SAMPLES_KEY_RDRAM | RDRAM offset if resident */
+    unsigned notes;        /* notes started on it so far */
+
+    /* from the game's libultra sound bank, if found in RDRAM */
+    bool     has_bank;
+    uint32_t len;          /* bytes */
+    uint8_t  type;         /* 0 ADPCM, 1 raw 16-bit */
+    bool     loops;
+    uint32_t loop_start, loop_end;   /* in sample frames */
+    int32_t  loop_count;   /* -1 = forever */
+    uint8_t  key_min, key_max, key_base;   /* MIDI notes */
+    int8_t   detune;       /* cents */
+} sample_info_t;
+
+/* fills *out for sample idx; the first call per sample searches RDRAM for its
+ * sound-bank records */
+bool samples_info(int idx, sample_info_t *out);
+
 /* muting a sample un-solos it and soloing un-mutes it */
 void samples_toggle_mute(int idx);
 void samples_toggle_solo(int idx);

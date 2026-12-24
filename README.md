@@ -31,6 +31,8 @@ By default the file is played back. Pass `--export-file` (`-x`) to write the PCM
 ### Muting samples
 While a track plays, lazyusf lists the instrument samples it has heard so far, numbered in the order they first played, 20 to a page. The number row `1`-`0` and the letter row `q`-`p` mute the samples on the current page, `Shift` + the same key solos them (when anything is soloed, only soloed samples are heard), and `[` / `]` switch pages. Muting a sample un-solos it and vice versa. A lit cell is a sample playing right now; red is muted, green soloed, grey silenced by another sample's solo. Shift + the number row assumes a US layout (`!@#$%^&*()`).
 
+`v` toggles a table of the current page's samples: ROM start offset, size, loop points, the note range and base note from the game's sound bank (libultra banks only), and how many notes have played on each.
+
 Other keys: `space` pause, `n` next track, `b` back, `f` toggle forever (on by default when playing), `x` exit.
 
 `--mute 1,3,5-7` mutes samples from the start, which also works with `--export-file`. Muting works by watching the emulated hardware: lazyusf tracks which RAM buffers hold which sample as the game copies them from the ROM, hands the audio processor silence when it reads a silenced sample, and restarts that voice's ADPCM decoder from a zero state. It is grouped by sample, not by sequence channel.

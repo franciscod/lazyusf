@@ -49,7 +49,7 @@
 #define START_SLOP       16
 
 /* keys of samples resident in RDRAM (not loaded through a cache buffer) */
-#define KEY_RDRAM        0x80000000u
+#define KEY_RDRAM        SAMPLES_KEY_RDRAM
 
 /* Activity history: one slot per BUCKET_MS of play_time, kept for
  * NBUCKETS * BUCKET_MS. That has to cover the audio queue latency (the display
@@ -68,6 +68,9 @@ typedef struct
 {
     uint32_t key;          /* ROM offset of the sample start, or KEY_RDRAM | dram */
     bool     muted, soloed;
+    unsigned notes;
+    bool     bank_searched;
+    sample_info_t bank;    /* the sound-bank fields of sample_info_t */
     /* hits[b % NBUCKETS] == b + 1 if a voice decoded the sample in bucket b */
     uint32_t hits[NBUCKETS];
 } sample_t;
@@ -286,7 +289,11 @@ void samples_on_audio_task(void)
 
             /* a note start names the sample this voice plays from now on */
             if (v && (flags & A_INIT) && loaded)
+            {
                 v->sample = sample_for_start(key_at_dram(load_dram));
+                if (v->sample >= 0)
+                    samples[v->sample].notes++;
+            }
 
             if (v && v->sample >= 0)
             {
@@ -323,6 +330,121 @@ void samples_on_rsp_read(uint32_t dram, uint8_t *dmem, uint32_t dmem_off, uint32
             dmem[((dmem_off + (r - dram)) & 0xFFF) ^ 3] = 0;
     }
     pthread_mutex_unlock(&lock);
+}
+
+/* ---- sound-bank lookup (details view) ---------------------------------- */
+
+/*
+ * libultra sound banks, once loaded and patched in RDRAM, hold for each sample
+ *
+ *   ALSound     { ALEnvelope *env; ALKeyMap *keyMap; ALWaveTable *wave;
+ *                 u8 pan, volume, flags; }
+ *   ALWaveTable { u8 *base; s32 len; u8 type, flags; ...; loop *, book * }
+ *   ALKeyMap    { u8 velMin, velMax, keyMin, keyMax, keyBase; s8 detune; }
+ *   loop        { u32 start, end; s32 count; ... }
+ *
+ * with base patched to the sample's ROM address. We find the wavetable by its
+ * base, then the sound that points to it. Games with their own sound driver
+ * use other formats and simply show no bank details.
+ */
+
+static uint32_t rd32(uint32_t a) { return *(uint32_t *)(N64MEM + (a & 0x7FFFFF)); }
+static uint8_t  rd8(uint32_t a)  { return N64MEM[(a & 0x7FFFFF) ^ 3]; }
+
+static bool is_ptr(uint32_t p)
+{
+    return (p >> 24) == 0x80 && (p & 0xFFFFFF) < RdramSize;
+}
+
+/* a pointer to the ALSound whose wave field points at the wavetable wt */
+static uint32_t find_sound(uint32_t wt)
+{
+    uint32_t want = 0x80000000u | wt;
+    /* banks usually store the sound right before its wavetable */
+    if (wt >= 8 && rd32(wt - 8) == want && is_ptr(rd32(wt - 16)) && is_ptr(rd32(wt - 12)))
+        return wt - 16;
+    for (uint32_t a = 8; a + 4 <= RdramSize; a += 4)
+        if (rd32(a) == want && is_ptr(rd32(a - 8)) && is_ptr(rd32(a - 4)))
+            return a - 8;
+    return 0;
+}
+
+static void bank_lookup(uint32_t key, sample_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (key & KEY_RDRAM)
+        return;
+    for (uint32_t wt = 0; wt + 20 <= RdramSize; wt += 4)
+    {
+        if ((rd32(wt) & 0x0FFFFFFF) != key)
+            continue;
+        uint32_t len = rd32(wt + 4), loop = rd32(wt + 12), book = rd32(wt + 16);
+        uint8_t type = rd8(wt + 8), flags = rd8(wt + 9);
+        if (len == 0 || len >= 0x1000000 || type > 1 || flags != 1)
+            continue;
+        if ((loop && !is_ptr(loop)) || (type == 0 && !is_ptr(book)))
+            continue;
+        uint32_t snd = find_sound(wt);
+        if (!snd)
+            continue;
+        uint32_t km = rd32(snd + 4) & 0x7FFFFF;
+
+        out->has_bank = true;
+        out->len = len;
+        out->type = type;
+        if (loop)
+        {
+            loop &= 0x7FFFFF;
+            out->loops = true;
+            out->loop_start = rd32(loop);
+            out->loop_end = rd32(loop + 4);
+            out->loop_count = (int32_t)rd32(loop + 8);
+        }
+        out->key_min = rd8(km + 2);
+        out->key_max = rd8(km + 3);
+        out->key_base = rd8(km + 4);
+        out->detune = (int8_t)rd8(km + 5);
+        return;
+    }
+}
+
+bool samples_info(int idx, sample_info_t *out)
+{
+    pthread_mutex_lock(&lock);
+    if (idx < 0 || idx >= nsamples)
+    {
+        pthread_mutex_unlock(&lock);
+        return false;
+    }
+    uint32_t key = samples[idx].key;
+    bool searched = samples[idx].bank_searched;
+    pthread_mutex_unlock(&lock);
+
+    if (!searched)
+    {
+        /* scan RDRAM without holding the lock so emulation is not stalled;
+         * the bank is static once loaded, so one look is enough */
+        sample_info_t bank;
+        bank_lookup(key, &bank);
+        pthread_mutex_lock(&lock);
+        if (idx < nsamples && samples[idx].key == key)
+        {
+            samples[idx].bank = bank;
+            samples[idx].bank_searched = true;
+        }
+        pthread_mutex_unlock(&lock);
+    }
+
+    pthread_mutex_lock(&lock);
+    bool ok = idx < nsamples;
+    if (ok)
+    {
+        *out = samples[idx].bank;
+        out->key = samples[idx].key;
+        out->notes = samples[idx].notes;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 
 /* ---- UI -------------------------------------------------------------------- */

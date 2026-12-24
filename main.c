@@ -93,19 +93,50 @@ static volatile int sample_page = 0;
 static const char mute_keys[] = "1234567890qwertyuiop";
 static const char solo_keys[] = "!@#$%^&*()QWERTYUIOP";
 
+/* toggled with 'v': a table of details for the samples on the current page */
+static volatile bool show_details = false;
+
+/* SGR style of sample idx's key cell at audible time t: lit (reverse video)
+ * while playing; red muted, green soloed, grey silenced by someone's solo */
+static const char *sample_style(int idx, double t)
+{
+    bool on = samples_was_active(idx, t);
+    if (samples_is_soloed(idx))
+        return on ? "1;7;32" : "32";
+    if (samples_is_muted(idx))
+        return on ? "1;7;31" : "31";
+    if (!samples_is_audible(idx))
+        return on ? "2;7" : "2";
+    return on ? "1;7" : "2";
+}
+
+/* the emulation runs ahead of the speakers by the queued audio; looking that
+ * far back makes the lights match what is heard */
+static double audible_time(void)
+{
+    return play_time - AudioQueuedMs();
+}
+
+/* page shown, clamped to the samples known now */
+static int current_page(int *pages_out)
+{
+    int n = samples_count();
+    int pages = n ? (n + SAMPLES_PER_PAGE - 1) / SAMPLES_PER_PAGE : 1;
+    int page = sample_page;
+    if (page >= pages) page = pages - 1;
+    if (pages_out) *pages_out = pages;
+    return page;
+}
+
 /* the line above the status line: one cell per sample key for the current page.
  * A lit (reverse video) cell is playing right now; colour is the state: red
  * muted, green soloed, grey silenced because something else is soloed. */
 static void print_samples_line(void)
 {
     int n = samples_count();
-    int pages = n ? (n + SAMPLES_PER_PAGE - 1) / SAMPLES_PER_PAGE : 1;
-    int page = sample_page;
-    if (page >= pages) page = pages - 1;
-
-    /* the emulation runs ahead of the speakers by the queued audio; look
-     * that far back so the lights match what is heard */
-    double t = play_time - AudioQueuedMs();
+    int pages;
+    int page = current_page(&pages);
+    double t = audible_time();
 
     printf("\r\033[K%-12s", "Samples:");
     for (int k = 0; k < SAMPLES_PER_PAGE; k++) {
@@ -115,28 +146,72 @@ static void print_samples_line(void)
             printf("  ");
             continue;
         }
-        bool on = samples_was_active(idx, t);
-        const char *style;
-        if (samples_is_soloed(idx))
-            style = on ? "1;7;32" : "32";
-        else if (samples_is_muted(idx))
-            style = on ? "1;7;31" : "31";
-        else if (!samples_is_audible(idx))
-            style = on ? "2;7" : "2";
-        else
-            style = on ? "1;7" : "2";
-        printf("\033[%sm%c\033[0m ", style, key);
+        printf("\033[%sm%c\033[0m ", sample_style(idx, t), key);
     }
-    if (pages > 1)
-        printf("  %d/%d", page + 1, pages);
+    printf("  [ ] %d/%d  %s[v] details\033[0m", page + 1, pages,
+           show_details ? "\033[7m" : "");
 }
 
-/* repaint the samples line and the status line below it; the cursor rests at
- * the end of the status line */
+/* lines in the live block (samples line, status line, details table) as last
+ * drawn; the cursor rests at the end of its last line. 0 = draw it from the
+ * current line, below the track info. */
+static int block_lines = 0;
+
+static const char *note_name(int n, char *buf)
+{
+    static const char *names[12] = { "C", "C#", "D", "D#", "E", "F",
+                                     "F#", "G", "G#", "A", "A#", "B" };
+    sprintf(buf, "%s%d", names[n % 12], n / 12 - 1);
+    return buf;
+}
+
+/* one row per sample on the current page, under a header; returns lines */
+static int print_details(void)
+{
+    int n = samples_count();
+    int page = current_page(NULL);
+    double t = audible_time();
+    int lines = 1;
+
+    printf("\n\r\033[K\033[2m%-5s%-10s%-8s%-15s%-11s%-6s%s\033[0m",
+           "key", "start", "bytes", "loop (frames)", "notes", "base", "played");
+    for (int k = 0; k < SAMPLES_PER_PAGE; k++) {
+        int idx = page * SAMPLES_PER_PAGE + k;
+        sample_info_t si;
+        if (idx >= n || !samples_info(idx, &si))
+            break;
+        char start[16], loop[24] = "-", range[16] = "-", base[8] = "-", a[8], b[8];
+        if (si.key & SAMPLES_KEY_RDRAM)
+            sprintf(start, "ram:%06x", si.key & 0xFFFFFF);
+        else
+            sprintf(start, "%06x", si.key);
+        char bytes[12] = "-";
+        if (si.has_bank) {
+            sprintf(bytes, "%x", si.len);
+            if (si.loops) {
+                if (si.loop_count < 0)
+                    sprintf(loop, "%u-%u", si.loop_start, si.loop_end);
+                else
+                    sprintf(loop, "%u-%u x%d", si.loop_start, si.loop_end, si.loop_count);
+            }
+            sprintf(range, "%s..%s", note_name(si.key_min, a), note_name(si.key_max, b));
+            note_name(si.key_base, base);
+        }
+        printf("\n\r\033[K  \033[%sm%c\033[0m  %-10s%-8s%-15s%-11s%-6s%u",
+               sample_style(idx, t), mute_keys[k], start, bytes, loop, range,
+               base, si.notes);
+        lines++;
+    }
+    return lines;
+}
+
+/* repaint the live block: samples line, status line and, if shown, the
+ * details table; the cursor rests at the end of the block */
 static void print_status(void)
 {
     if (!isatty(STDOUT_FILENO)) return;
-    printf("\033[F");
+    if (block_lines > 1)
+        printf("\033[%dF", block_lines - 1);
     print_samples_line();
     printf("\n");
     uint32_t cur_ms = (uint32_t)play_time;
@@ -151,11 +226,16 @@ static void print_status(void)
             hint, cur_ms / 60000, (cur_ms / 1000) % 60,
             tot_ms / 60000, (tot_ms / 1000) % 60, mark);
     }
+    int lines = 2;
+    if (show_details)
+        lines += print_details();
+    printf("\033[J");             /* clear what a taller block left below */
+    block_lines = lines;
     fflush(stdout);
 }
 
 /* number of lines in the track-info block printed by print_track_info() */
-#define TRACK_LINES 7
+#define TRACK_INFO_LINES 6
 
 /* (re)print the full track-info block followed by the status line, at the
  * current cursor position. Used on first display and to restore the display
@@ -172,7 +252,7 @@ static void print_track_info(void)
     printf("%-12s%s\033[K\n", "Genre:", genre);
     printf("%-12s%s\033[K\n", "Copyright:", copyright);
     printf("%-12s%s\033[K\n", "Year:", year);
-    printf("\033[K\n");          /* placeholder for the samples line */
+    block_lines = 0;             /* the live block starts on this line */
     print_status();
 }
 
@@ -183,11 +263,32 @@ static bool raw_mode_wanted = false;
 
 /* re-apply the raw terminal settings captured by enable_raw_mode().
  * async-signal-safe: only calls tcsetattr. */
+/* The cursor is hidden while we own the terminal (it would flicker through
+ * the live block on every redraw) and shown again whenever raw mode is left:
+ * on exit, Ctrl-Z and the emergency exit in sig(). Only write() is used, so
+ * this is async-signal-safe. */
+static volatile sig_atomic_t cursor_hidden = 0;
+
+static void hide_cursor(void)
+{
+    if (!isatty(STDOUT_FILENO)) return;
+    (void)write(STDOUT_FILENO, "\033[?25l", 6);
+    cursor_hidden = 1;
+}
+
+static void show_cursor(void)
+{
+    if (!cursor_hidden) return;
+    (void)write(STDOUT_FILENO, "\033[?25h", 6);
+    cursor_hidden = 0;
+}
+
 static void apply_raw_mode(void)
 {
     if (!raw_mode_wanted) return;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_termios);
     raw_mode_active = true;
+    hide_cursor();
 }
 
 static void disable_raw_mode(void)
@@ -196,6 +297,7 @@ static void disable_raw_mode(void)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
         raw_mode_active = false;
     }
+    show_cursor();
 }
 
 static void enable_raw_mode(void)
@@ -255,6 +357,12 @@ static void *key_reader(void *arg)
             } else {
                 track_time = saved_track_time;
             }
+            pthread_mutex_lock(&term_mutex);
+            if (display_ready) print_status();
+            pthread_mutex_unlock(&term_mutex);
+            break;
+        case 'v': case 'V':
+            show_details = !show_details;
             pthread_mutex_lock(&term_mutex);
             if (display_ready) print_status();
             pthread_mutex_unlock(&term_mutex);
@@ -332,6 +440,7 @@ void sig(int signo)
         if (quitting) {
             if (raw_mode_active)
                 tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
+            show_cursor();
             _exit(128 + signo);
         }
         quitting = 1;
@@ -376,6 +485,7 @@ static void *suspend_thread(void *arg)
         disable_raw_mode();
         if (was_active)
             (void)write(STDOUT_FILENO, "\r\n", 2);
+        block_lines = 0;
         pthread_mutex_unlock(&term_mutex);
 
         self_suspending = 1;       /* tell cont_handler we own this resume */
@@ -554,7 +664,7 @@ void usage(char progName[])
     printf("\t-i\t--interpreter\t\t use interpreter, slows down emulation; use it if recompiler (default) fails\n\n");
 
 #ifdef PLAYBACK_SUPPORT
-    puts("Keys while playing: space pause, n/b next/back, f toggle forever, 1-0 and q-p mute samples, shift+key solo them, [ and ] previous/next page of samples, x exit\n");
+    puts("Keys while playing: space pause, n/b next/back, f toggle forever, 1-0 and q-p mute samples, shift+key solo them, [ and ] previous/next page of samples, v sample details, x exit\n");
 #endif
 
     puts("Available placeholders for output filename: (each placeholder should only appear once in your output filename)");
@@ -716,8 +826,9 @@ int main(int argc, char** argv)
             if(playForever)
                 track_time |= 1u << (sizeof(uint32_t)*8 - 1);
             pthread_mutex_lock(&term_mutex);
+            /* back up over the live block and track info to redraw them */
             if(!first_track && isatty(STDOUT_FILENO))
-                printf("\033[%dF", TRACK_LINES);
+                printf("\033[%dF", block_lines - 1 + TRACK_INFO_LINES);
             first_track = false;
 
             display_ready = true;
